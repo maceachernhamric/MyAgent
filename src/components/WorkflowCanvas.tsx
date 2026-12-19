@@ -5,6 +5,9 @@ import {
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
+  Download,
+  FileCode2,
+  FileImage,
   GitBranch,
   LayoutGrid,
   LayoutTemplate,
@@ -44,6 +47,11 @@ import {
   type WorkflowTemplateCategory,
   type WorkflowTopologyTemplate,
 } from '../lib/workflowTemplates';
+import {
+  buildWorkflowTopologySvg,
+  downloadWorkflowPng,
+  downloadWorkflowSvg,
+} from '../lib/workflowExport';
 import { AgentAvatar } from './AgentAvatar';
 
 export interface CanvasStepRuntime {
@@ -63,6 +71,7 @@ export interface CanvasEdgeRuntime {
 }
 
 interface WorkflowCanvasProps {
+  workflowName?: string;
   agents: AgentConfig[];
   steps: WorkflowStep[];
   edges: WorkflowEdge[];
@@ -135,6 +144,7 @@ function shortModelName(model?: string): string {
 }
 
 export function WorkflowCanvas({
+  workflowName,
   agents,
   steps,
   edges,
@@ -161,6 +171,10 @@ export function WorkflowCanvas({
     edges: WorkflowEdge[];
   } | null>(null);
   const templateMenuRef = useRef<HTMLDivElement | null>(null);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [exportDarkBg, setExportDarkBg] = useState(false);
+  const [exportingImage, setExportingImage] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [dragNode, setDragNode] = useState<DragNodeState | null>(null);
   const [dragWire, setDragWire] = useState<DragWireState | null>(null);
@@ -197,16 +211,22 @@ export function WorkflowCanvas({
     return () => window.clearTimeout(t);
   }, [canvasNotice, undoSnapshot]);
 
-  // Close template popover on outside click or Escape
+  // Close template / export popovers on outside click or Escape
   useEffect(() => {
-    if (!templateMenuOpen) return;
+    if (!templateMenuOpen && !exportMenuOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
       if (templateMenuRef.current && !templateMenuRef.current.contains(e.target as Node)) {
         setTemplateMenuOpen(false);
       }
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setTemplateMenuOpen(false);
+      if (e.key === 'Escape') {
+        setTemplateMenuOpen(false);
+        setExportMenuOpen(false);
+      }
     };
     window.addEventListener('mousedown', handlePointerDown);
     window.addEventListener('keydown', handleKeyDown);
@@ -214,7 +234,7 @@ export function WorkflowCanvas({
       window.removeEventListener('mousedown', handlePointerDown);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [templateMenuOpen]);
+  }, [templateMenuOpen, exportMenuOpen]);
 
   const agentMap = useMemo(() => {
     const map = new Map<string, AgentConfig>();
@@ -432,6 +452,35 @@ export function WorkflowCanvas({
     setSelectedEdgeId(null);
     setUndoSnapshot(null);
     setCanvasNotice('');
+  };
+
+  const handleExportTopology = async (format: 'svg' | 'png') => {
+    if (steps.length === 0 || exportingImage) return;
+    setExportingImage(true);
+    try {
+      const baseName = workflowName || 'workflow-topology';
+      const { svgString, width, height } = buildWorkflowTopologySvg({
+        workflowName: workflowName || '协作工作流拓扑图',
+        steps,
+        edges,
+        agents,
+        stepStates,
+        edgeRuntimeMeta,
+        isDark: exportDarkBg,
+      });
+      if (format === 'svg') {
+        downloadWorkflowSvg(baseName, svgString);
+        setCanvasNotice('已导出矢量 SVG 拓扑图，可直接插入文档或 PPT。');
+      } else {
+        await downloadWorkflowPng(baseName, svgString, width, height, 2);
+        setCanvasNotice('已导出 2× 高清 PNG 拓扑图（含图例与节点状态）。');
+      }
+      setExportMenuOpen(false);
+    } catch (err) {
+      setCanvasNotice(err instanceof Error ? err.message : '导出拓扑图失败，请稍后重试。');
+    } finally {
+      setExportingImage(false);
+    }
   };
 
   const handleUpdateNode = (stepId: string, patch: Partial<WorkflowStep>) => {
@@ -705,6 +754,98 @@ export function WorkflowCanvas({
             >
               <Maximize2 className="w-3 h-3" />
             </button>
+          </div>
+
+          <div ref={exportMenuRef} className="relative">
+            <button
+              type="button"
+              disabled={steps.length === 0 || exportingImage}
+              onClick={() => {
+                setExportDarkBg(document.documentElement.classList.contains('dark'));
+                setExportMenuOpen((v) => !v);
+                setTemplateMenuOpen(false);
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-45 whitespace-nowrap"
+              title="导出当前拓扑图为高清 PNG 或 SVG 矢量图"
+            >
+              {exportingImage ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>导出图片</span>
+              <ChevronDown
+                className={`w-3 h-3 transition-transform ${exportMenuOpen ? 'rotate-180' : ''}`}
+              />
+            </button>
+
+            {exportMenuOpen && (
+              <div className="absolute right-0 top-full mt-2 z-40 w-60 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl overflow-hidden">
+                <div className="px-3.5 py-2.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                    导出背景
+                  </span>
+                  <div className="inline-flex items-center p-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setExportDarkBg(false)}
+                      className={`px-2 py-0.5 rounded transition-colors ${
+                        !exportDarkBg
+                          ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 font-medium shadow-xs'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      浅色
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setExportDarkBg(true)}
+                      className={`px-2 py-0.5 rounded transition-colors ${
+                        exportDarkBg
+                          ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 font-medium shadow-xs'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      深色
+                    </button>
+                  </div>
+                </div>
+                <div className="p-1.5 space-y-0.5">
+                  <button
+                    type="button"
+                    disabled={exportingImage}
+                    onClick={() => void handleExportTopology('png')}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 text-left rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+                  >
+                    <FileImage className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-900 dark:text-slate-100">
+                        导出高清 PNG（2×）
+                      </div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                        适合汇报 PPT、飞书与即时分享
+                      </div>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportingImage}
+                    onClick={() => void handleExportTopology('svg')}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 text-left rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+                  >
+                    <FileCode2 className="w-4 h-4 text-violet-700 dark:text-violet-400 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-900 dark:text-slate-100">
+                        导出矢量 SVG
+                      </div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                        无限缩放无锯齿，适合文档归档
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <button
