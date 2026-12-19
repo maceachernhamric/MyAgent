@@ -838,7 +838,24 @@ function truncateStr(val: unknown, maxLen: number): string {
 
 function formatGeminiError(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED') || raw.includes('403')) {
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('free tier is not available') ||
+    lower.includes('project-unavailable') ||
+    lower.includes('set up billing')
+  ) {
+    return {
+      status: 403,
+      message:
+        '当前项目的 Gemini API 免费额度不可用（403）。请在 https://aistudio.google.com/billing 为项目开通计费升级到付费层级，或在 Settings > Secrets 中切换为已启用计费的 GEMINI_API_KEY。',
+    };
+  }
+  if (
+    raw.includes('API_KEY_INVALID') ||
+    raw.includes('PERMISSION_DENIED') ||
+    lower.includes('permission_denied') ||
+    raw.includes('403')
+  ) {
     return {
       status: 403,
       message: 'API 密钥无效或权限不足，请在 Settings > Secrets 面板检查您的 GEMINI_API_KEY。',
@@ -2304,6 +2321,115 @@ async function startServer() {
     } catch (err) {
       const formatted = formatGeminiError(err);
       console.error('[Eval Judge Endpoint Error]', err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // AI Diagnosis & Prompt Optimization endpoint based on failed/low-scoring eval cases
+  app.post('/api/eval/diagnose', async (req, res) => {
+    try {
+      const body = req.body as {
+        agentName?: unknown;
+        systemInstruction?: unknown;
+        cases?: unknown;
+      };
+      const agentName =
+        typeof body?.agentName === 'string' ? body.agentName.trim().slice(0, 80) : '当前 Agent';
+      const systemInstruction =
+        typeof body?.systemInstruction === 'string'
+          ? body.systemInstruction.trim().slice(0, 6000)
+          : '';
+      const rawCases = Array.isArray(body?.cases) ? body.cases.slice(0, 8) : [];
+
+      if (rawCases.length === 0) {
+        res.status(400).json({ error: '缺少可供诊断的评测用例结果。' });
+        return;
+      }
+
+      const caseBlocks = rawCases.map((item, idx) => {
+        const c = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+        const prompt = typeof c.prompt === 'string' ? c.prompt.trim().slice(0, 500) : '';
+        const actualOutput =
+          typeof c.actualOutput === 'string' ? c.actualOutput.trim().slice(0, 700) : '';
+        const judgeCriteria =
+          typeof c.judgeCriteria === 'string' ? c.judgeCriteria.trim().slice(0, 300) : '';
+        const reason = typeof c.reason === 'string' ? c.reason.trim().slice(0, 300) : '';
+        const score = typeof c.score === 'number' ? c.score : 0;
+        const missing = Array.isArray(c.missingKeywords)
+          ? c.missingKeywords.map((k) => String(k || '').trim()).filter(Boolean).slice(0, 8)
+          : [];
+        return [
+          `【用例 ${idx + 1} · 得分 ${score}】`,
+          `问题：${prompt}`,
+          judgeCriteria ? `评分标准：${judgeCriteria}` : '',
+          missing.length > 0 ? `缺失关键词：${missing.join('、')}` : '',
+          reason ? `判分说明：${reason}` : '',
+          `实际输出：${actualOutput || '（无输出）'}`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+      });
+
+      const response = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: [
+          {
+            type: 'text',
+            text: [
+              `你是一位资深的 AI Agent 提示词工程专家。请诊断「${agentName}」在回归评测中表现不佳的用例，并给出可直接替换使用的新版系统提示词。`,
+              `【当前系统提示词】\n${systemInstruction || '（当前为空，请从零设计清晰可靠的系统提示词）'}`,
+              `【待诊断用例】\n${caseBlocks.join('\n\n')}`,
+              '输出要求：\n1. summary：一句话总结核心短板（不超过 80 字）。\n2. rootCauses：列出 2-4 条具体的根因（中文）。\n3. keyChanges：列出 2-4 条针对性的提示词改动点（中文）。\n4. suggestedPrompt：保留原业务定位的同时修复上述问题，提供结构清晰、约束明确、可直接落地的完整中文系统提示词。',
+            ].join('\n\n'),
+          },
+        ],
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              summary: { type: 'string' },
+              rootCauses: { type: 'array', items: { type: 'string' } },
+              keyChanges: { type: 'array', items: { type: 'string' } },
+              suggestedPrompt: { type: 'string' },
+            },
+            required: ['summary', 'rootCauses', 'keyChanges', 'suggestedPrompt'],
+          },
+        },
+        generation_config: { thinking_level: 'low' },
+        store: false,
+      });
+
+      const rawText = (response.output_text || '{}').trim();
+      const parsed = JSON.parse(rawText) as {
+        summary?: unknown;
+        rootCauses?: unknown;
+        keyChanges?: unknown;
+        suggestedPrompt?: unknown;
+      };
+
+      const suggestedPrompt =
+        typeof parsed.suggestedPrompt === 'string' && parsed.suggestedPrompt.trim()
+          ? parsed.suggestedPrompt.trim().slice(0, 6000)
+          : systemInstruction;
+
+      res.json({
+        summary:
+          typeof parsed.summary === 'string' && parsed.summary.trim()
+            ? parsed.summary.trim().slice(0, 240)
+            : '已完成失败用例诊断并生成优化版提示词。',
+        rootCauses: Array.isArray(parsed.rootCauses)
+          ? parsed.rootCauses.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 6)
+          : [],
+        keyChanges: Array.isArray(parsed.keyChanges)
+          ? parsed.keyChanges.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 6)
+          : [],
+        suggestedPrompt,
+      });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      console.error('[Eval Diagnose Error]', err);
       res.status(formatted.status).json({ error: formatted.message });
     }
   });

@@ -10,10 +10,20 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { CheckCircle2, Download, Search, Trash2, X, XCircle } from 'lucide-react';
+import { CheckCircle2, Coins, Download, RotateCcw, Search, Settings2, Trash2, X, XCircle } from 'lucide-react';
 import { RunLog } from '../types/agent';
 import { TOOL_NAME_MAP } from '../lib/toolsCatalog';
 import { getMillis } from '../lib/firestoreService';
+import {
+  CostCurrency,
+  DEFAULT_PRICING,
+  TokenPricingConfig,
+  estimateRunTokens,
+  formatCost,
+  formatTokenCount,
+  loadPricingConfig,
+  savePricingConfig,
+} from '../lib/tokenCost';
 
 interface RunsViewProps {
   runs: RunLog[];
@@ -56,6 +66,56 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'success' | 'error'>('all');
   const [selectedRun, setSelectedRun] = useState<RunLog | null>(null);
+  const [currency, setCurrency] = useState<CostCurrency>(() => {
+    try {
+      const saved = window.localStorage.getItem('lingshu-cost-currency');
+      if (saved === 'CNY' || saved === 'USD') return saved;
+    } catch {
+      // ignore storage issues
+    }
+    return 'USD';
+  });
+  const [pricing, setPricing] = useState<TokenPricingConfig>(() => loadPricingConfig());
+  const [pricingOpen, setPricingOpen] = useState(false);
+
+  const handleCurrencyChange = (next: CostCurrency) => {
+    setCurrency(next);
+    try {
+      window.localStorage.setItem('lingshu-cost-currency', next);
+    } catch {
+      // ignore storage issues
+    }
+  };
+
+  const updateModelRate = (modelKey: string, field: 'inputPer1M' | 'outputPer1M', raw: string) => {
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num < 0) return;
+    setPricing((prev) => {
+      const current = prev.models[modelKey] || DEFAULT_PRICING.models['gemini-helium'];
+      const next: TokenPricingConfig = {
+        ...prev,
+        models: {
+          ...prev.models,
+          [modelKey]: {
+            ...current,
+            [field]: Math.min(1000, num),
+          },
+        },
+      };
+      savePricingConfig(next);
+      return next;
+    });
+  };
+
+  const updateUsdToCny = (raw: string) => {
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0 || num > 50) return;
+    setPricing((prev) => {
+      const next = { ...prev, usdToCny: num };
+      savePricingConfig(next);
+      return next;
+    });
+  };
 
   const chartGridColor = isDark ? '#1e293b' : '#e2e8f0';
   const chartTickColor = isDark ? '#94a3b8' : '#64748b';
@@ -164,6 +224,91 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
       }));
   }, [runs]);
 
+  const runTokenMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof estimateRunTokens>>();
+    for (const run of runs) {
+      map.set(run.id, estimateRunTokens(run, pricing));
+    }
+    return map;
+  }, [runs, pricing]);
+
+  const tokenStats = useMemo(() => {
+    let totalInput = 0;
+    let totalOutput = 0;
+    let totalCostUsd = 0;
+    for (const run of runs) {
+      const est = runTokenMap.get(run.id);
+      if (!est) continue;
+      totalInput += est.inputTokens;
+      totalOutput += est.outputTokens;
+      totalCostUsd += est.costUsd;
+    }
+    const totalTokens = totalInput + totalOutput;
+    const count = runs.length;
+    return {
+      totalInput,
+      totalOutput,
+      totalTokens,
+      totalCostUsd,
+      avgTokens: count > 0 ? Math.round(totalTokens / count) : 0,
+      avgCostUsd: count > 0 ? totalCostUsd / count : 0,
+    };
+  }, [runs, runTokenMap]);
+
+  const dailyTokenSeries = useMemo(() => {
+    const map = new Map<
+      string,
+      { day: string; inputTokens: number; outputTokens: number; costUsd: number; sortKey: number }
+    >();
+    for (const run of runs) {
+      const est = runTokenMap.get(run.id);
+      if (!est) continue;
+      const ms = getMillis(run.createdAt) || Date.now();
+      const key = formatDayKey(ms);
+      const entry = map.get(key) || {
+        day: key,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        sortKey: ms,
+      };
+      entry.inputTokens += est.inputTokens;
+      entry.outputTokens += est.outputTokens;
+      entry.costUsd += est.costUsd;
+      map.set(key, entry);
+    }
+    return Array.from(map.values())
+      .sort((a, b) => a.sortKey - b.sortKey)
+      .slice(-14);
+  }, [runs, runTokenMap]);
+
+  const costByAgent = useMemo(() => {
+    const map = new Map<string, { fullName: string; totalTokens: number; costUsd: number; runs: number }>();
+    for (const run of runs) {
+      const est = runTokenMap.get(run.id);
+      if (!est) continue;
+      const key = run.agentName || '未命名';
+      const entry = map.get(key) || { fullName: key, totalTokens: 0, costUsd: 0, runs: 0 };
+      entry.totalTokens += est.totalTokens;
+      entry.costUsd += est.costUsd;
+      entry.runs += 1;
+      map.set(key, entry);
+    }
+    return Array.from(map.values())
+      .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
+      .slice(0, 6)
+      .map((item) => ({
+        name: item.fullName.length > 10 ? `${item.fullName.slice(0, 10)}…` : item.fullName,
+        fullName: item.fullName,
+        totalTokens: item.totalTokens,
+        runs: item.runs,
+        costUsd: item.costUsd,
+        displayCost: Number(
+          (currency === 'CNY' ? item.costUsd * pricing.usdToCny : item.costUsd).toFixed(4)
+        ),
+      }));
+  }, [runs, runTokenMap, currency, pricing.usdToCny]);
+
   const escapeCsvCell = (value: unknown): string => {
     const str = String(value ?? '');
     if (/[",\r\n]/.test(str)) {
@@ -186,20 +331,32 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
       '调用工具',
       '引用数',
       '耗时(ms)',
+      '估算输入Token',
+      '估算输出Token',
+      '估算总Token',
+      `预估费用(${currency})`,
     ];
-    const rows = filtered.map((run) => [
-      formatDateTime(run),
-      run.agentName,
-      run.model,
-      run.status === 'success' ? '成功' : '失败',
-      run.promptPreview,
-      run.outputPreview,
-      run.errorMessage,
-      run.toolCallCount,
-      (run.toolsUsed || []).map((id) => TOOL_NAME_MAP[id] || id).join(' | '),
-      run.citationCount,
-      run.latencyMs,
-    ]);
+    const rows = filtered.map((run) => {
+      const est = runTokenMap.get(run.id) || estimateRunTokens(run, pricing);
+      const dispCost = currency === 'CNY' ? est.costUsd * pricing.usdToCny : est.costUsd;
+      return [
+        formatDateTime(run),
+        run.agentName,
+        run.model,
+        run.status === 'success' ? '成功' : '失败',
+        run.promptPreview,
+        run.outputPreview,
+        run.errorMessage,
+        run.toolCallCount,
+        (run.toolsUsed || []).map((id) => TOOL_NAME_MAP[id] || id).join(' | '),
+        run.citationCount,
+        run.latencyMs,
+        est.inputTokens,
+        est.outputTokens,
+        est.totalTokens,
+        dispCost.toFixed(6),
+      ];
+    });
     const csvLines = [
       headers.map(escapeCsvCell).join(','),
       ...rows.map((r) => r.map(escapeCsvCell).join(',')),
@@ -247,6 +404,302 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
           </p>
         </div>
       </div>
+
+      {/* Token Consumption & Estimated Cost Dashboard */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-900 flex items-center justify-center text-emerald-700 dark:text-emerald-400 shrink-0">
+              <Coins className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Token 消耗量与预估费用看板
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                基于历史运行的中英文文本量及工具/引用上下文自动估算，费用按参考单价计算
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="inline-flex rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 overflow-hidden text-xs font-mono">
+              {(['USD', 'CNY'] as const).map((cur) => (
+                <button
+                  key={cur}
+                  type="button"
+                  onClick={() => handleCurrencyChange(cur)}
+                  className={`px-2.5 py-1 transition-colors ${
+                    currency === cur
+                      ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-semibold'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  {cur === 'USD' ? 'USD $' : 'CNY ¥'}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setPricingOpen((v) => !v)}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors ${
+                pricingOpen
+                  ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-900'
+                  : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700'
+              }`}
+            >
+              <Settings2 className="w-3.5 h-3.5" />
+              <span>单价配置</span>
+            </button>
+          </div>
+        </div>
+
+        {pricingOpen && (
+          <div className="p-4 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-slate-700 dark:text-slate-200">
+                自定义参考单价（USD / 1M Tokens，自动保存在本地）
+              </span>
+              <div className="flex items-center gap-3">
+                <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                  <span>USD→CNY 汇率</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0.1"
+                    max="50"
+                    value={pricing.usdToCny}
+                    onChange={(e) => updateUsdToCny(e.target.value)}
+                    className="w-16 px-2 py-0.5 font-mono rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-600 text-slate-900 dark:text-slate-100"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPricing(DEFAULT_PRICING);
+                    savePricingConfig(DEFAULT_PRICING);
+                  }}
+                  className="inline-flex items-center gap-1 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>恢复默认</span>
+                </button>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {Object.entries(pricing.models).map(([key, rate]) => (
+                <div
+                  key={key}
+                  className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-2"
+                >
+                  <div className="font-mono font-semibold text-slate-800 dark:text-slate-200 truncate">
+                    {rate.label}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="space-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>输入 ($/1M)</span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min="0"
+                        value={rate.inputPer1M}
+                        onChange={(e) => updateModelRate(key, 'inputPer1M', e.target.value)}
+                        className="w-full px-2 py-1 font-mono rounded bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-600 text-slate-900 dark:text-slate-100"
+                      />
+                    </label>
+                    <label className="space-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>输出 ($/1M)</span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min="0"
+                        value={rate.outputPer1M}
+                        onChange={(e) => updateModelRate(key, 'outputPer1M', e.target.value)}
+                        className="w-full px-2 py-1 font-mono rounded bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-600 text-slate-900 dark:text-slate-100"
+                      />
+                    </label>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="p-3.5 rounded-lg bg-slate-50/80 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80">
+            <div className="text-xs text-slate-500 dark:text-slate-400">预估总 Token</div>
+            <div className="mt-1 text-xl font-bold font-mono text-slate-900 dark:text-slate-100 tabular-nums">
+              {formatTokenCount(tokenStats.totalTokens)}
+            </div>
+            <div className="mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+              入 {formatTokenCount(tokenStats.totalInput)} · 出 {formatTokenCount(tokenStats.totalOutput)}
+            </div>
+          </div>
+          <div className="p-3.5 rounded-lg bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-900/70">
+            <div className="text-xs text-emerald-800 dark:text-emerald-300">预估总费用</div>
+            <div className="mt-1 text-xl font-bold font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+              {formatCost(tokenStats.totalCostUsd, currency, pricing.usdToCny)}
+            </div>
+            <div className="mt-0.5 text-[11px] text-emerald-700/80 dark:text-emerald-400/80">
+              累计 {runs.length} 次调用
+            </div>
+          </div>
+          <div className="p-3.5 rounded-lg bg-slate-50/80 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80">
+            <div className="text-xs text-slate-500 dark:text-slate-400">单次平均 Token</div>
+            <div className="mt-1 text-xl font-bold font-mono text-slate-900 dark:text-slate-100 tabular-nums">
+              {formatTokenCount(tokenStats.avgTokens)}
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              含系统指令与工具上下文估算
+            </div>
+          </div>
+          <div className="p-3.5 rounded-lg bg-slate-50/80 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80">
+            <div className="text-xs text-slate-500 dark:text-slate-400">单次平均费用</div>
+            <div className="mt-1 text-xl font-bold font-mono text-slate-900 dark:text-slate-100 tabular-nums">
+              {formatCost(tokenStats.avgCostUsd, currency, pricing.usdToCny)}
+            </div>
+            <div className="mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+              当前计价：{currency}
+            </div>
+          </div>
+        </div>
+
+        {!loading && runs.length > 0 && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 pt-1">
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-2.5">
+                <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  每日 Token 消耗（输入 vs 输出）
+                </h3>
+                <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2 h-2 rounded-xs bg-sky-500 inline-block" />
+                    输入
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2 h-2 rounded-xs bg-violet-500 inline-block" />
+                    输出
+                  </span>
+                </div>
+              </div>
+              <div className="h-44 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={dailyTokenSeries} margin={{ top: 4, right: 10, left: -12, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke={chartGridColor} vertical={false} />
+                    <XAxis
+                      dataKey="day"
+                      tick={{ fontSize: 11, fill: chartTickColor }}
+                      axisLine={{ stroke: chartGridColor }}
+                      tickLine={false}
+                    />
+                    <YAxis
+                      tick={{ fontSize: 11, fill: chartTickColor }}
+                      axisLine={false}
+                      tickLine={false}
+                      tickFormatter={(v: number) => formatTokenCount(v)}
+                    />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: tooltipBg,
+                        border: tooltipBorder,
+                        borderRadius: '8px',
+                        color: '#f8fafc',
+                        fontSize: '12px',
+                      }}
+                      formatter={(val, name) => [
+                        formatTokenCount(Number(val) || 0),
+                        name === 'inputTokens' ? '输入 Token' : '输出 Token',
+                      ]}
+                      labelFormatter={(_, payload) => {
+                        const row = payload?.[0]?.payload as
+                          | { day?: string; costUsd?: number }
+                          | undefined;
+                        return row
+                          ? `${row.day} · 预估 ${formatCost(row.costUsd || 0, currency, pricing.usdToCny)}`
+                          : '';
+                      }}
+                    />
+                    <Bar dataKey="inputTokens" stackId="tok" fill="#0ea5e9" maxBarSize={32} />
+                    <Bar
+                      dataKey="outputTokens"
+                      stackId="tok"
+                      fill="#8b5cf6"
+                      radius={[4, 4, 0, 0]}
+                      maxBarSize={32}
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-2.5">
+                <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  按 Agent / 工作流预估费用排行（Top 6）
+                </h3>
+                <span className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400">
+                  {currency}
+                </span>
+              </div>
+              <div className="h-44 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart
+                    data={costByAgent}
+                    layout="vertical"
+                    margin={{ top: 4, right: 16, left: 4, bottom: 0 }}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" stroke={chartGridColor} horizontal={false} />
+                    <XAxis
+                      type="number"
+                      tick={{ fontSize: 11, fill: chartTickColor }}
+                      axisLine={{ stroke: chartGridColor }}
+                      tickLine={false}
+                      tickFormatter={(v: number) => `${currency === 'CNY' ? '¥' : '$'}${v}`}
+                    />
+                    <YAxis
+                      type="category"
+                      dataKey="name"
+                      width={90}
+                      tick={{ fontSize: 11, fill: chartTickColor }}
+                      axisLine={false}
+                      tickLine={false}
+                    />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: tooltipBg,
+                        border: tooltipBorder,
+                        borderRadius: '8px',
+                        color: '#f8fafc',
+                        fontSize: '12px',
+                      }}
+                      itemStyle={{ color: '#6ee7b7' }}
+                      formatter={(_val, _name, item) => {
+                        const row = item?.payload as
+                          | { costUsd?: number; totalTokens?: number; runs?: number }
+                          | undefined;
+                        return [
+                          `${formatCost(row?.costUsd || 0, currency, pricing.usdToCny)}（${formatTokenCount(row?.totalTokens || 0)} · ${row?.runs || 0} 次）`,
+                          '预估费用',
+                        ];
+                      }}
+                      labelFormatter={(_, payload) => {
+                        const row = payload?.[0]?.payload as { fullName?: string } | undefined;
+                        return row?.fullName || '';
+                      }}
+                    />
+                    <Bar
+                      dataKey="displayCost"
+                      fill={isDark ? '#34d399' : '#059669'}
+                      radius={[0, 4, 4, 0]}
+                      maxBarSize={22}
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* Real Observability Trend Charts */}
       {!loading && runs.length > 0 && (
@@ -591,11 +1044,15 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
                   <th className="text-left px-4 py-3 whitespace-nowrap">状态</th>
                   <th className="text-right px-4 py-3 whitespace-nowrap">工具调用</th>
                   <th className="text-right px-4 py-3 whitespace-nowrap">引用数</th>
+                  <th className="text-right px-4 py-3 whitespace-nowrap hidden xl:table-cell">预估 Token</th>
+                  <th className="text-right px-4 py-3 whitespace-nowrap hidden xl:table-cell">预估费用</th>
                   <th className="text-right px-4 py-3 whitespace-nowrap">耗时 (ms)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {filtered.map((run) => (
+                {filtered.map((run) => {
+                  const est = runTokenMap.get(run.id) || estimateRunTokens(run, pricing);
+                  return (
                   <tr
                     key={run.id}
                     onClick={() => setSelectedRun(run)}
@@ -629,11 +1086,18 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
                     <td className="px-4 py-2.5 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
                       {run.citationCount}
                     </td>
+                    <td className="px-4 py-2.5 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums hidden xl:table-cell">
+                      {formatTokenCount(est.totalTokens)}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono text-xs text-emerald-700 dark:text-emerald-400 tabular-nums hidden xl:table-cell whitespace-nowrap">
+                      {formatCost(est.costUsd, currency, pricing.usdToCny)}
+                    </td>
                     <td className="px-4 py-2.5 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
                       {run.latencyMs}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -683,6 +1147,36 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
                   </p>
                 </div>
               </div>
+
+              {(() => {
+                const est = runTokenMap.get(selectedRun.id) || estimateRunTokens(selectedRun, pricing);
+                return (
+                  <div className="p-3.5 rounded-lg bg-emerald-50/50 dark:bg-emerald-950/25 border border-emerald-200/80 dark:border-emerald-900/60 space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-medium text-emerald-900 dark:text-emerald-200">
+                        估算 Token 与预估费用
+                      </span>
+                      <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                        {formatCost(est.costUsd, currency, pricing.usdToCny)}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 text-xs font-mono tabular-nums">
+                      <div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">输入</div>
+                        <div className="text-slate-900 dark:text-slate-100">{formatTokenCount(est.inputTokens)}</div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">输出</div>
+                        <div className="text-slate-900 dark:text-slate-100">{formatTokenCount(est.outputTokens)}</div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">总计</div>
+                        <div className="text-slate-900 dark:text-slate-100 font-semibold">{formatTokenCount(est.totalTokens)}</div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div>
                 <h4 className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">

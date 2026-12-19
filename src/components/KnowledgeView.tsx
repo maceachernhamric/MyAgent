@@ -40,17 +40,26 @@ export function KnowledgeView({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [retrievalOpen, setRetrievalOpen] = useState(false);
   const [retrievalQuery, setRetrievalQuery] = useState('');
+  const [retrievalAgentId, setRetrievalAgentId] = useState<string>('all');
+  const [retrievalTopK, setRetrievalTopK] = useState<number>(6);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const retrievalScopeDocs = useMemo(() => {
+    if (retrievalAgentId === 'all') return docs;
+    const ag = agents.find((a) => a.id === retrievalAgentId);
+    if (!ag) return docs;
+    return docs.filter((d) => ag.knowledgeIds.includes(d.id));
+  }, [docs, agents, retrievalAgentId]);
 
   const retrievalPreview = useMemo(() => {
     const q = retrievalQuery.trim();
-    if (!q || docs.length === 0) return [];
+    if (!q || retrievalScopeDocs.length === 0) return [];
     return retrieveRelevantChunks(
-      docs.map((d) => ({ id: d.id, title: d.title, content: d.content })),
+      retrievalScopeDocs.map((d) => ({ id: d.id, title: d.title, content: d.content })),
       q,
-      { topK: 6, maxTotalChars: 5400, maxChunkChars: 520 }
+      { topK: retrievalTopK, maxTotalChars: 6400, maxChunkChars: 520 }
     );
-  }, [docs, retrievalQuery]);
+  }, [retrievalScopeDocs, retrievalQuery, retrievalTopK]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -448,10 +457,10 @@ export function KnowledgeView({
               <div className="flex items-center gap-2 min-w-0">
                 <Search className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
                 <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  分段检索测试
+                  检索调试沙盒
                 </span>
                 <span className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                  预览 Agent 对话时会命中的知识片段与高亮关键词
+                  按文档范围与 Top-K 实时预览 Agent 召回切片、相关度分数与命中高亮
                 </span>
               </div>
               {retrievalOpen ? (
@@ -463,6 +472,48 @@ export function KnowledgeView({
 
             {retrievalOpen && (
               <div className="px-4 pb-4 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <div className="inline-flex items-center gap-1.5">
+                    <span className="text-slate-500 dark:text-slate-400">范围</span>
+                    <select
+                      value={retrievalAgentId}
+                      onChange={(e) => setRetrievalAgentId(e.target.value)}
+                      className="px-2.5 py-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md text-slate-800 dark:text-slate-200"
+                    >
+                      <option value="all">全部知识库文档（{docs.length} 篇）</option>
+                      {agents.map((ag) => (
+                        <option key={ag.id} value={ag.id}>
+                          Agent：{ag.name}（{ag.knowledgeIds.filter((id) => docs.some((d) => d.id === id)).length} 篇）
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="inline-flex items-center gap-1.5">
+                    <span className="text-slate-500 dark:text-slate-400">Top-K</span>
+                    <div className="inline-flex rounded-md border border-slate-200 dark:border-slate-700 overflow-hidden bg-slate-50 dark:bg-slate-800">
+                      {[3, 6, 10].map((k) => (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => setRetrievalTopK(k)}
+                          className={`px-2 py-1 font-mono text-[11px] transition-colors ${
+                            retrievalTopK === k
+                              ? 'bg-blue-700 text-white'
+                              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                          }`}
+                        >
+                          {k}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {retrievalQuery.trim() && (
+                    <span className="ml-auto font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      命中 {retrievalPreview.length} / 范围 {retrievalScopeDocs.length} 篇
+                    </span>
+                  )}
+                </div>
+
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
@@ -482,22 +533,26 @@ export function KnowledgeView({
                   )}
                 </div>
 
-                {docs.length === 0 ? (
+                {retrievalScopeDocs.length === 0 ? (
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    暂无可检索文档，请先上传、抓取网页或新建文档。
+                    {docs.length === 0
+                      ? '暂无可检索文档，请先上传、抓取网页或新建文档。'
+                      : '当前所选 Agent 尚未绑定任何知识库文档，请切换为「全部知识库文档」或先在 Agent 配置中绑定。'}
                   </p>
                 ) : !retrievalQuery.trim() ? (
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    输入任意关键词或自然语言问题，系统将在全部 {docs.length} 篇文档中按相关度召回 Top 6 分段并高亮命中词。
+                    输入任意关键词或自然语言问题，系统将在 {retrievalScopeDocs.length} 篇文档中按相关度召回 Top {retrievalTopK} 分段并高亮命中词。
                   </p>
                 ) : retrievalPreview.length === 0 ? (
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     未找到匹配片段，请尝试更换查询词。
                   </p>
                 ) : (
-                  <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
+                  <div className="space-y-2.5 max-h-96 overflow-y-auto pr-1">
                     {retrievalPreview.map((chunk) => {
                       const sourceDoc = docs.find((d) => d.id === chunk.docId);
+                      const maxScore = Math.max(...retrievalPreview.map((c) => c.score), 1);
+                      const pct = Math.max(6, Math.min(100, Math.round((chunk.score / maxScore) * 100)));
                       return (
                         <div
                           key={`${chunk.snippetId}-${chunk.docId}`}
@@ -515,9 +570,19 @@ export function KnowledgeView({
                                 § {chunk.heading}
                               </span>
                             )}
-                            <span className="ml-auto font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                              相关度 {chunk.score}
+                            <span className="ml-auto inline-flex items-center gap-2 font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                              <span>{chunk.content.length} 字</span>
+                              <span>·</span>
+                              <span className="text-amber-700 dark:text-amber-400 font-semibold">
+                                相关度 {chunk.score}
+                              </span>
                             </span>
+                          </div>
+                          <div className="h-1 w-full bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-amber-500 dark:bg-amber-400 rounded-full transition-all"
+                              style={{ width: `${pct}%` }}
+                            />
                           </div>
                           {chunk.matchedTerms.length > 0 && (
                             <p className="text-[11px] text-slate-500 dark:text-slate-400">

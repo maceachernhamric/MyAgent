@@ -1,7 +1,9 @@
 import { useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  Check,
   CheckCircle2,
+  Copy,
   FileJson,
   GitCompare,
   Loader2,
@@ -12,6 +14,7 @@ import {
   Square,
   Trash2,
   Upload,
+  Wand2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -44,6 +47,7 @@ interface EvalsViewProps {
   onGoToAgents: () => void;
   onExportSuites: () => void;
   onImportSuites: (rawJson: string) => Promise<void>;
+  onApplyAgentPrompt?: (agentId: string, nextPrompt: string, note: string) => Promise<void>;
 }
 
 function makeCaseId() {
@@ -77,6 +81,7 @@ export function EvalsView({
   onGoToAgents,
   onExportSuites,
   onImportSuites,
+  onApplyAgentPrompt,
 }: EvalsViewProps) {
   const [selectedSuiteId, setSelectedSuiteId] = useState<string | null>(null);
   const [targetAgentId, setTargetAgentId] = useState<string>('');
@@ -115,6 +120,20 @@ export function EvalsView({
   });
   const [rejudgingKey, setRejudgingKey] = useState<string | null>(null);
   const [rejudgedOverrides, setRejudgedOverrides] = useState<Record<string, EvalCaseResult>>({});
+  const [diagnosing, setDiagnosing] = useState(false);
+  const [diagnosisOpen, setDiagnosisOpen] = useState(false);
+  const [diagnosisResult, setDiagnosisResult] = useState<{
+    agentId: string;
+    agentName: string;
+    originalPrompt: string;
+    summary: string;
+    rootCauses: string[];
+    keyChanges: string[];
+    suggestedPrompt: string;
+    caseCount: number;
+  } | null>(null);
+  const [applyingPrompt, setApplyingPrompt] = useState(false);
+  const [copiedSuggested, setCopiedSuggested] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -312,6 +331,75 @@ export function EvalsView({
       setRunError(err instanceof Error ? err.message : 'AI 自动评分失败，请稍后重试。');
     } finally {
       setRejudgingKey(null);
+    }
+  };
+
+  const handleDiagnoseRun = async () => {
+    if (!inspectedRun || diagnosing) return;
+    const targetAgent = agents.find((a) => a.id === inspectedRun.agentId) || effectiveAgent;
+    if (!targetAgent) return;
+
+    const mergedRows = inspectedRun.results.map(
+      (r, idx) => rejudgedOverrides[`${inspectedRun.id}:${r.caseId}:${idx}`] || r
+    );
+    const failing = mergedRows.filter((r) => !r.passed);
+    const targetCases = (failing.length > 0 ? failing : [...mergedRows].sort((a, b) => a.score - b.score)).slice(0, 6);
+    if (targetCases.length === 0) return;
+
+    setDiagnosing(true);
+    setRunError('');
+    try {
+      const res = await fetch('/api/eval/diagnose', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agentName: targetAgent.name,
+          systemInstruction: targetAgent.systemInstruction,
+          cases: targetCases,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        summary?: string;
+        rootCauses?: string[];
+        keyChanges?: string[];
+        suggestedPrompt?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.suggestedPrompt) {
+        throw new Error(data.error || 'AI 诊断失败，请稍后重试。');
+      }
+      setDiagnosisResult({
+        agentId: targetAgent.id,
+        agentName: targetAgent.name,
+        originalPrompt: targetAgent.systemInstruction,
+        summary: data.summary || '已完成失败用例诊断。',
+        rootCauses: Array.isArray(data.rootCauses) ? data.rootCauses : [],
+        keyChanges: Array.isArray(data.keyChanges) ? data.keyChanges : [],
+        suggestedPrompt: data.suggestedPrompt,
+        caseCount: targetCases.length,
+      });
+      setDiagnosisOpen(true);
+    } catch (err) {
+      setRunError(err instanceof Error ? err.message : 'AI 诊断失败，请稍后重试。');
+    } finally {
+      setDiagnosing(false);
+    }
+  };
+
+  const handleApplyDiagnosisPrompt = async () => {
+    if (!diagnosisResult || !onApplyAgentPrompt || applyingPrompt) return;
+    setApplyingPrompt(true);
+    try {
+      await onApplyAgentPrompt(
+        diagnosisResult.agentId,
+        diagnosisResult.suggestedPrompt,
+        `评测集 AI 诊断优化（${selectedSuite?.name || '回归集'}）`
+      );
+      setDiagnosisOpen(false);
+    } catch (err) {
+      setRunError(err instanceof Error ? err.message : '应用优化提示词失败。');
+    } finally {
+      setApplyingPrompt(false);
     }
   };
 
@@ -1272,7 +1360,7 @@ export function EvalsView({
             ) : (
               /* Case-by-case Progress / Detailed Results */
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                     {running
                       ? `正在运行第 ${Math.min(runningIdx + 1, selectedSuite.cases.length)} / ${selectedSuite.cases.length} 条用例...`
@@ -1281,9 +1369,24 @@ export function EvalsView({
                         : '用例列表'}
                   </h3>
                   {!running && inspectedRun && (
-                    <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                      {formatTime(inspectedRun.createdAt)} · 均值 {inspectedRun.avgLatencyMs} ms
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        disabled={diagnosing || inspectedRun.results.length === 0}
+                        onClick={() => void handleDiagnoseRun()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/60 border border-violet-200 dark:border-violet-900 rounded-md hover:bg-violet-100 dark:hover:bg-violet-900/60 disabled:opacity-50 transition-colors whitespace-nowrap"
+                      >
+                        {diagnosing ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Wand2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>{diagnosing ? 'AI 诊断中…' : 'AI 诊断并优化提示词'}</span>
+                      </button>
+                      <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                        {formatTime(inspectedRun.createdAt)} · 均值 {inspectedRun.avgLatencyMs} ms
+                      </span>
+                    </div>
                   )}
                 </div>
 
@@ -1603,6 +1706,159 @@ export function EvalsView({
               >
                 {savingSuite ? '保存中...' : '保存评测集'}
               </button>
+            </div>
+          </aside>
+        </div>
+      )}
+      {/* AI Diagnosis & Prompt Optimization Lab Drawer */}
+      {diagnosisOpen && diagnosisResult && (
+        <div className="fixed inset-0 z-50 flex justify-end">
+          <div
+            className="fixed inset-0 bg-slate-900/35 dark:bg-black/65 backdrop-blur-[1px]"
+            onClick={() => setDiagnosisOpen(false)}
+            aria-hidden="true"
+          />
+          <aside className="relative w-full max-w-4xl bg-white dark:bg-slate-900 h-full border-l border-slate-200 dark:border-slate-800 flex flex-col z-10 shadow-2xl">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <Wand2 className="w-4 h-4 text-violet-600 dark:text-violet-400" />
+                  <span>Prompt 调优实验室 · {diagnosisResult.agentName}</span>
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  基于 {diagnosisResult.caseCount} 条代表性评测结果诊断短板，应用时将自动保存旧版本快照便于回滚。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDiagnosisOpen(false)}
+                aria-label="关闭诊断面板"
+                className="p-2 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-6 space-y-5">
+              <div className="p-4 rounded-xl bg-violet-50/70 dark:bg-violet-950/35 border border-violet-200 dark:border-violet-900 space-y-3">
+                <p className="text-sm font-medium text-violet-950 dark:text-violet-100">
+                  诊断结论：{diagnosisResult.summary}
+                </p>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                  {diagnosisResult.rootCauses.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="font-semibold text-violet-800 dark:text-violet-300">
+                        定位到的根因
+                      </div>
+                      <ul className="list-disc pl-4 space-y-1 text-slate-700 dark:text-slate-200 leading-relaxed">
+                        {diagnosisResult.rootCauses.map((rc, i) => (
+                          <li key={i}>{rc}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {diagnosisResult.keyChanges.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="font-semibold text-emerald-800 dark:text-emerald-300">
+                        核心改动点
+                      </div>
+                      <ul className="list-disc pl-4 space-y-1 text-slate-700 dark:text-slate-200 leading-relaxed">
+                        {diagnosisResult.keyChanges.map((kc, i) => (
+                          <li key={i}>{kc}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="flex flex-col space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                      当前原版提示词
+                    </span>
+                    <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                      {diagnosisResult.originalPrompt.length} 字
+                    </span>
+                  </div>
+                  <pre className="flex-1 min-h-[260px] max-h-[420px] overflow-y-auto p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-300 whitespace-pre-wrap break-words font-sans leading-relaxed">
+                    {diagnosisResult.originalPrompt || '（当前未设置系统提示词）'}
+                  </pre>
+                </div>
+
+                <div className="flex flex-col space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-violet-700 dark:text-violet-300">
+                      AI 建议优化版（可直接微调）
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                        {diagnosisResult.suggestedPrompt.length} 字
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(diagnosisResult.suggestedPrompt);
+                            setCopiedSuggested(true);
+                            setTimeout(() => setCopiedSuggested(false), 1500);
+                          } catch {
+                            // ignore
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 rounded hover:bg-slate-200 dark:hover:bg-slate-700"
+                      >
+                        {copiedSuggested ? (
+                          <Check className="w-3 h-3 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        <span>{copiedSuggested ? '已复制' : '复制'}</span>
+                      </button>
+                    </div>
+                  </div>
+                  <textarea
+                    value={diagnosisResult.suggestedPrompt}
+                    onChange={(e) =>
+                      setDiagnosisResult((prev) =>
+                        prev ? { ...prev, suggestedPrompt: e.target.value } : prev
+                      )
+                    }
+                    className="flex-1 min-h-[260px] max-h-[420px] p-3.5 rounded-xl bg-white dark:bg-slate-900 border-2 border-violet-200 dark:border-violet-800 text-xs text-slate-900 dark:text-slate-100 leading-relaxed focus:outline-none focus:ring-2 focus:ring-violet-500/20 resize-y"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="px-6 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                应用后将自动归档原提示词为新版本快照，随后可再次运行回归评测验证通过率提升。
+              </p>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setDiagnosisOpen(false)}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700"
+                >
+                  取消
+                </button>
+                {onApplyAgentPrompt && (
+                  <button
+                    type="button"
+                    disabled={applyingPrompt || !diagnosisResult.suggestedPrompt.trim()}
+                    onClick={() => void handleApplyDiagnosisPrompt()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-violet-700 rounded-lg hover:bg-violet-800 disabled:opacity-50 transition-colors"
+                  >
+                    {applyingPrompt ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Check className="w-3.5 h-3.5" />
+                    )}
+                    <span>{applyingPrompt ? '应用中…' : '一键应用到 Agent'}</span>
+                  </button>
+                )}
+              </div>
             </div>
           </aside>
         </div>

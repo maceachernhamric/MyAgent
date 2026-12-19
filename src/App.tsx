@@ -1465,6 +1465,7 @@ function WorkspaceApp() {
           {section === 'agents' && (
             <AgentsView
               agents={agents}
+              runs={runs}
               loading={loadingData}
               importing={importingTemplates}
               onCreateNew={() => void openEditorForAgent(null)}
@@ -1505,6 +1506,7 @@ function WorkspaceApp() {
             <PlaygroundView
               agents={agents}
               knowledgeDocs={knowledgeDocs}
+              customTools={customTools}
               evalSuites={evalSuites}
               conversations={conversations}
               activeAgentId={activeAgentId}
@@ -1553,6 +1555,28 @@ function WorkspaceApp() {
               onGoToAgents={() => setSection('agents')}
               onExportSuites={handleExportEvalSuites}
               onImportSuites={handleImportEvalSuites}
+              onApplyAgentPrompt={async (agentId, nextPrompt, note) => {
+                const target = agents.find((a) => a.id === agentId);
+                if (!target) throw new Error('目标 Agent 不存在');
+                await handleSaveAgent(
+                  {
+                    name: target.name,
+                    description: target.description,
+                    category: target.category,
+                    avatarKey: target.avatarKey,
+                    model: target.model,
+                    thinkingLevel: target.thinkingLevel,
+                    systemInstruction: nextPrompt,
+                    enabledTools: [...target.enabledTools],
+                    customToolIds: [...(target.customToolIds || [])],
+                    knowledgeIds: [...target.knowledgeIds],
+                    starterPrompts: [...target.starterPrompts],
+                    pinned: target.pinned,
+                  },
+                  target.id,
+                  note
+                );
+              }}
             />
           )}
 

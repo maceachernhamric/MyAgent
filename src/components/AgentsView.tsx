@@ -12,12 +12,20 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { AgentCategory, AgentConfig } from '../types/agent';
+import { AgentCategory, AgentConfig, RunLog } from '../types/agent';
 import { CATEGORY_LABELS, TOOL_NAME_MAP } from '../lib/toolsCatalog';
+import {
+  CostCurrency,
+  estimateRunTokens,
+  formatCost,
+  formatTokenCount,
+  loadPricingConfig,
+} from '../lib/tokenCost';
 import { AgentAvatar } from './AgentAvatar';
 
 interface AgentsViewProps {
   agents: AgentConfig[];
+  runs?: RunLog[];
   loading: boolean;
   importing: boolean;
   onCreateNew: () => void;
@@ -43,6 +51,7 @@ const FILTER_TABS: Array<{ value: 'all' | AgentCategory; label: string }> = [
 
 export function AgentsView({
   agents,
+  runs = [],
   loading,
   importing,
   onCreateNew,
@@ -59,6 +68,31 @@ export function AgentsView({
   const [categoryFilter, setCategoryFilter] = useState<'all' | AgentCategory>('all');
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const pricing = useMemo(() => loadPricingConfig(), []);
+  const costCurrency = useMemo<CostCurrency>(() => {
+    try {
+      const saved = window.localStorage.getItem('lingshu-cost-currency');
+      if (saved === 'CNY' || saved === 'USD') return saved;
+    } catch {
+      // ignore storage issues
+    }
+    return 'USD';
+  }, []);
+
+  const agentUsageMap = useMemo(() => {
+    const map = new Map<string, { count: number; tokens: number; costUsd: number }>();
+    for (const run of runs) {
+      if (!run.agentId) continue;
+      const est = estimateRunTokens(run, pricing);
+      const prev = map.get(run.agentId) || { count: 0, tokens: 0, costUsd: 0 };
+      prev.count += 1;
+      prev.tokens += est.totalTokens;
+      prev.costUsd += est.costUsd;
+      map.set(run.agentId, prev);
+    }
+    return map;
+  }, [runs, pricing]);
 
   const handleJsonFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -280,6 +314,19 @@ export function AgentsView({
                   {agent.enabledTools.map((id) => TOOL_NAME_MAP[id] || id).join(' · ')}
                 </p>
               )}
+
+              {(() => {
+                const usage = agentUsageMap.get(agent.id);
+                if (!usage) return null;
+                return (
+                  <p className="mt-2 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                    {usage.count} 次调用 · ~{formatTokenCount(usage.tokens)} Token · 预估{' '}
+                    <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                      {formatCost(usage.costUsd, costCurrency, pricing.usdToCny)}
+                    </span>
+                  </p>
+                );
+              })()}
 
               <div className="mt-4 pt-3.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
                 <button

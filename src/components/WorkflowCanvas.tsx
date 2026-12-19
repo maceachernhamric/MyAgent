@@ -598,32 +598,83 @@ export function WorkflowCanvas({
     setCanvasNotice('已重做上一步画布编辑');
   };
 
-  // Global keyboard shortcuts: Ctrl/Cmd+Z (undo), Ctrl/Cmd+Shift+Z or Ctrl+Y (redo)
+  const handleDuplicateNode = (stepId: string) => {
+    if (steps.length >= 8) {
+      setCanvasNotice('每条工作流最多支持 8 个节点。');
+      return;
+    }
+    const source = stepById.get(stepId);
+    if (!source) return;
+    const cloned: WorkflowStep = {
+      ...source,
+      id: makeStepId(),
+      label: `${source.label}（副本）`.slice(0, 48),
+      x: clampCoord((source.x ?? 48) + 44, 16, 3400),
+      y: clampCoord((source.y ?? 48) + 44, 16, 3400),
+    };
+    commitGraphChange([...steps, cloned], edges);
+    setSelectedEdgeId(null);
+    setSelectedNodeId(cloned.id);
+    setInspectorOpen(true);
+    setCanvasNotice('已复制节点（Ctrl+D）');
+  };
+
+  // Global keyboard shortcuts: Ctrl/Cmd+Z (undo), Ctrl/Cmd+Shift+Z or Ctrl+Y (redo),
+  // Ctrl/Cmd+S (save), Ctrl/Cmd+D (duplicate selected node), Delete/Backspace (delete selected)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (running) return;
       const target = e.target as HTMLElement | null;
-      if (
+      const isEditingText =
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
+          target.isContentEditable);
+
+      const mod = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+
+      // Always intercept Ctrl/Cmd+S inside canvas so the browser doesn't open Save Page
+      if (mod && key === 's') {
+        e.preventDefault();
+        if (!running && !saving && dirty) {
+          void onSaveGraph().then(() => setCanvasNotice('已保存工作流拓扑（Ctrl+S）'));
+        } else if (!dirty) {
+          setCanvasNotice('当前拓扑已是最新保存状态');
+        }
         return;
       }
-      const mod = e.metaKey || e.ctrlKey;
-      if (!mod) return;
-      const key = e.key.toLowerCase();
-      if (key === 'z' && !e.shiftKey) {
+
+      if (running || isEditingText) return;
+
+      if (mod && key === 'z' && !e.shiftKey) {
         if (historyPast.length > 0) {
           e.preventDefault();
           handleUndo();
         }
-      } else if ((key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey)) {
+      } else if (mod && ((key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey))) {
         if (historyFuture.length > 0) {
           e.preventDefault();
           handleRedo();
+        }
+      } else if (mod && key === 'd') {
+        if (selectedNodeId) {
+          e.preventDefault();
+          handleDuplicateNode(selectedNodeId);
+        }
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedEdgeId) {
+          e.preventDefault();
+          handleDeleteEdge(selectedEdgeId);
+          setCanvasNotice('已删除所选连线');
+        } else if (selectedNodeId) {
+          if (steps.length <= 1) {
+            setCanvasNotice('工作流至少需保留 1 个节点');
+          } else {
+            e.preventDefault();
+            handleDeleteNode(selectedNodeId);
+            setCanvasNotice('已删除所选节点（可按 Ctrl+Z 撤销）');
+          }
         }
       }
     };

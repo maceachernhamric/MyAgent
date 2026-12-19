@@ -4,6 +4,7 @@ import remarkGfm from 'remark-gfm';
 import {
   BookOpen,
   Check,
+  Columns2,
   Copy,
   ExternalLink,
   FileDown,
@@ -11,6 +12,7 @@ import {
   FlaskConical,
   Image as ImageIcon,
   Loader2,
+  MessageSquare,
   Mic,
   PanelRightClose,
   PanelRightOpen,
@@ -32,6 +34,7 @@ import {
   ChatMessage,
   CitationItem,
   ConversationSummary,
+  CustomTool,
   EvalCase,
   EvalSuite,
   KnowledgeCitation,
@@ -41,6 +44,7 @@ import {
 import { CATEGORY_LABELS, TOOL_NAME_MAP } from '../lib/toolsCatalog';
 import { highlightSegments } from '../lib/kbRetrieval';
 import { AgentAvatar } from './AgentAvatar';
+import { ArenaComparePanel } from './ArenaComparePanel';
 
 export interface StreamingDraft {
   content: string;
@@ -53,6 +57,7 @@ export interface StreamingDraft {
 interface PlaygroundViewProps {
   agents: AgentConfig[];
   knowledgeDocs: KnowledgeDoc[];
+  customTools?: CustomTool[];
   evalSuites: EvalSuite[];
   conversations: ConversationSummary[];
   activeAgentId: string | null;
@@ -110,6 +115,7 @@ function readFileAsDataUrl(file: File): Promise<string> {
 export function PlaygroundView({
   agents,
   knowledgeDocs,
+  customTools = [],
   evalSuites,
   conversations,
   activeAgentId,
@@ -135,6 +141,7 @@ export function PlaygroundView({
 }: PlaygroundViewProps) {
   const [input, setInput] = useState('');
   const [traceOpen, setTraceOpen] = useState(true);
+  const [arenaMode, setArenaMode] = useState(false);
   const [selectedMsgId, setSelectedMsgId] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
@@ -853,6 +860,45 @@ export function PlaygroundView({
     </div>
   );
 
+  if (arenaMode) {
+    return (
+      <div className="h-[calc(100vh-4rem)] flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950">
+        <div className="px-5 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-3 shrink-0">
+          <div className="inline-flex p-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+            <button
+              type="button"
+              onClick={() => setArenaMode(false)}
+              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-md text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              <span>单聊调试</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setArenaMode(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-md bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-xs"
+            >
+              <Columns2 className="w-3.5 h-3.5" />
+              <span>Arena 对比</span>
+            </button>
+          </div>
+          <span className="text-xs text-slate-500 dark:text-slate-400 hidden sm:inline">
+            并行流式输出对比不同 Agent 或模型的效果与耗时
+          </span>
+        </div>
+        <ArenaComparePanel
+          agents={agents}
+          knowledgeDocs={knowledgeDocs}
+          customTools={customTools}
+          onSwitchToSingle={(agent) => {
+            onSelectAgent(agent.id);
+            setArenaMode(false);
+          }}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="h-[calc(100vh-4rem)] flex overflow-hidden bg-slate-50 dark:bg-slate-950 relative">
       {/* Left Conversation History Pane */}
@@ -958,6 +1004,15 @@ export function PlaygroundView({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setArenaMode(true)}
+                title="切换到双 Agent / 双模型并排对比对话（Arena）"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-900 hover:bg-blue-100 dark:hover:bg-blue-900/50 rounded-md transition-colors whitespace-nowrap shrink-0"
+              >
+                <Columns2 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Arena 对比</span>
+              </button>
               <button
                 type="button"
                 disabled={messages.length === 0}
