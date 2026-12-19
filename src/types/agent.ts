@@ -73,11 +73,24 @@ export interface AgentVersion {
   createdAt?: TimestampLike;
 }
 
+export type WorkflowEdgeConditionType = 'always' | 'contains' | 'not_contains';
+
+export interface WorkflowEdge {
+  id: string;
+  fromStepId: string;
+  toStepId: string;
+  conditionType: WorkflowEdgeConditionType;
+  conditionValue: string;
+  label?: string;
+}
+
 export interface WorkflowStep {
   id: string;
   agentId: string;
   label: string;
   instructionTemplate: string;
+  x?: number;
+  y?: number;
 }
 
 export interface WorkflowConfig {
@@ -86,6 +99,7 @@ export interface WorkflowConfig {
   name: string;
   description: string;
   steps: WorkflowStep[];
+  edges?: WorkflowEdge[];
   createdAt?: TimestampLike;
   updatedAt?: TimestampLike;
 }
@@ -94,6 +108,7 @@ export interface WorkflowDraftInput {
   name: string;
   description: string;
   steps: WorkflowStep[];
+  edges?: WorkflowEdge[];
 }
 
 export interface KnowledgeDoc {
@@ -139,6 +154,19 @@ export interface ConversationSummary {
   updatedAt?: TimestampLike;
 }
 
+export interface ChatAttachmentMeta {
+  name: string;
+  mimeType: string;
+  kind: 'image' | 'pdf' | 'text';
+  sizeBytes: number;
+}
+
+export interface ChatAttachmentPayload extends ChatAttachmentMeta {
+  dataBase64?: string;
+  textContent?: string;
+  previewUrl?: string;
+}
+
 export interface ChatMessage {
   id: string;
   ownerId: string;
@@ -149,6 +177,7 @@ export interface ChatMessage {
   citations: CitationItem[];
   traceSteps: TraceStep[];
   knowledgeCitations?: KnowledgeCitation[];
+  attachments?: ChatAttachmentMeta[];
   createdAt?: TimestampLike;
 }
 
@@ -275,9 +304,10 @@ export interface CustomToolDraftInput {
 
 export interface WorkflowRunStepRecord {
   stepIndex: number;
+  stepId?: string;
   label: string;
   agentName: string;
-  status: 'done' | 'error';
+  status: 'done' | 'error' | 'skipped';
   outputText: string;
   latencyMs: number;
   traceSteps: TraceStep[];

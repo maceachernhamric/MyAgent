@@ -227,6 +227,9 @@
         "knowledgeCitations": {
           "type": "array"
         },
+        "attachments": {
+          "type": "array"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -370,7 +373,7 @@
     },
     "Workflow": {
       "title": "Workflow",
-      "description": "Multi-agent sequential orchestration workflow.",
+      "description": "Multi-agent DAG orchestration workflow supporting serial, parallel, and conditional branch edges.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -389,6 +392,9 @@
           "maxLength": 300
         },
         "steps": {
+          "type": "array"
+        },
+        "edges": {
           "type": "array"
         },
         "createdAt": {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -8,13 +8,18 @@ import {
   ChevronLeft,
   ChevronRight,
   ExternalLink,
+  FileJson,
+  GitBranch,
   History,
   Pause,
   Pencil,
   Play,
   Plus,
   RotateCcw,
+  SkipForward,
+  Square,
   Trash2,
+  Upload,
   X,
   XCircle,
 } from 'lucide-react';
@@ -26,6 +31,7 @@ import {
   TraceStep,
   WorkflowConfig,
   WorkflowDraftInput,
+  WorkflowEdge,
   WorkflowRunRecord,
   WorkflowRunStepRecord,
   WorkflowStep,
@@ -33,6 +39,16 @@ import {
 import { consumeSsePost } from '../lib/sse';
 import { getMillis } from '../lib/firestoreService';
 import { LIMITS } from '../lib/toolsCatalog';
+import {
+  autoLayoutWorkflow,
+  deriveWorkflowEdges,
+  ensureNodePositions,
+  getTopologySummary,
+  makeEdgeId,
+  makeStepId,
+  validateDag,
+} from '../lib/workflowGraph';
+import { WorkflowCanvas } from './WorkflowCanvas';
 
 interface WorkflowsViewProps {
   workflows: WorkflowConfig[];
@@ -60,21 +76,21 @@ interface WorkflowsViewProps {
     latencyMs: number;
   }) => Promise<void>;
   onGoToAgents: () => void;
+  onExportWorkflows: () => void;
+  onImportWorkflows: (rawJson: string) => Promise<void>;
 }
 
 interface StepRuntimeState {
+  stepId: string;
   stepIndex: number;
   label: string;
   agentName: string;
-  status: 'pending' | 'running' | 'done' | 'error';
+  status: 'pending' | 'running' | 'done' | 'error' | 'skipped';
   outputText: string;
   latencyMs: number;
   traceSteps: TraceStep[];
   citations: CitationItem[];
-}
-
-function makeStepId() {
-  return `step_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  parallelCount?: number;
 }
 
 function formatTime(ts?: { toMillis?: () => number; seconds?: number }): string {
@@ -104,11 +120,20 @@ export function WorkflowsView({
   onDeleteWorkflowRun,
   onRecordWorkflowRun,
   onGoToAgents,
+  onExportWorkflows,
+  onImportWorkflows,
 }: WorkflowsViewProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [mode, setMode] = useState<'run' | 'history'>('run');
+  const [mode, setMode] = useState<'canvas' | 'run' | 'history'>('canvas');
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingWorkflow, setEditingWorkflow] = useState<WorkflowConfig | null>(null);
+
+  // Visual Canvas draft topology state
+  const [draftSteps, setDraftSteps] = useState<WorkflowStep[]>([]);
+  const [draftEdges, setDraftEdges] = useState<WorkflowEdge[]>([]);
+  const [graphDirty, setGraphDirty] = useState(false);
+  const [savingGraph, setSavingGraph] = useState(false);
+  const syncedWorkflowIdRef = useRef<string | null>(null);
 
   // Editor state
   const [wfName, setWfName] = useState('');
@@ -123,7 +148,12 @@ export function WorkflowsView({
   const [running, setRunning] = useState(false);
   const [runError, setRunError] = useState('');
   const [stepStates, setStepStates] = useState<StepRuntimeState[]>([]);
+  const [edgeRuntimeStatus, setEdgeRuntimeStatus] = useState<
+    Record<string, 'matched' | 'skipped'>
+  >({});
   const [totalLatencyMs, setTotalLatencyMs] = useState<number | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   // Replay state
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
@@ -131,9 +161,46 @@ export function WorkflowsView({
   const [isPlaying, setIsPlaying] = useState(false);
   const [showAllWorkflowRuns, setShowAllWorkflowRuns] = useState(false);
 
+  const handleJsonFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const text = await file.text();
+    await onImportWorkflows(text);
+  };
+
   const selectedWorkflow = useMemo(
     () => workflows.find((w) => w.id === selectedId) || workflows[0] || null,
     [workflows, selectedId]
+  );
+
+  // Sync draft canvas topology when switching workflows or when clean upstream data refreshes
+  useEffect(() => {
+    if (!selectedWorkflow) {
+      syncedWorkflowIdRef.current = null;
+      setDraftSteps([]);
+      setDraftEdges([]);
+      setGraphDirty(false);
+      return;
+    }
+    const switched = syncedWorkflowIdRef.current !== selectedWorkflow.id;
+    if (switched || !graphDirty) {
+      const normalizedSteps = selectedWorkflow.steps.map((s) => ({
+        ...s,
+        id: s.id || makeStepId(),
+      }));
+      const derivedEdges = deriveWorkflowEdges(normalizedSteps, selectedWorkflow.edges);
+      const positionedSteps = ensureNodePositions(normalizedSteps, derivedEdges);
+      setDraftSteps(positionedSteps);
+      setDraftEdges(derivedEdges);
+      setGraphDirty(false);
+      syncedWorkflowIdRef.current = selectedWorkflow.id;
+    }
+  }, [selectedWorkflow, graphDirty]);
+
+  const activeTopologySummary = useMemo(
+    () => getTopologySummary(draftSteps, draftEdges),
+    [draftSteps, draftEdges]
   );
 
   const filteredRuns = useMemo(() => {
@@ -209,6 +276,30 @@ export function WorkflowsView({
     setEditorOpen(true);
   };
 
+  const handleSaveGraph = async () => {
+    if (!selectedWorkflow) return;
+    const check = validateDag(draftSteps, draftEdges);
+    if (!check.valid) {
+      setRunError(check.cycleError || '工作流拓扑存在闭环，无法保存。');
+      return;
+    }
+    setSavingGraph(true);
+    setRunError('');
+    try {
+      await onUpdateWorkflow(selectedWorkflow.id, {
+        name: selectedWorkflow.name,
+        description: selectedWorkflow.description,
+        steps: draftSteps,
+        edges: draftEdges,
+      });
+      setGraphDirty(false);
+    } catch (err) {
+      setRunError(err instanceof Error ? err.message : '保存拓扑失败');
+    } finally {
+      setSavingGraph(false);
+    }
+  };
+
   const handleSaveWorkflow = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!wfName.trim()) {
@@ -222,20 +313,57 @@ export function WorkflowsView({
     setSavingWf(true);
     setEditorError('');
     try {
+      const normalizedSteps: WorkflowStep[] = wfSteps.map((s, idx) => ({
+        id: s.id || makeStepId(),
+        agentId: s.agentId || agents[0]?.id || '',
+        label: s.label.trim() || `步骤 ${idx + 1}`,
+        instructionTemplate:
+          s.instructionTemplate.trim() || (idx === 0 ? '{{input}}' : '{{prev}}'),
+        ...(typeof s.x === 'number' && typeof s.y === 'number' ? { x: s.x, y: s.y } : {}),
+      }));
+
+      let nextEdges: WorkflowEdge[];
+      if (editingWorkflow?.edges !== undefined) {
+        const validIds = new Set(normalizedSteps.map((s) => s.id));
+        nextEdges = editingWorkflow.edges.filter(
+          (ed) => validIds.has(ed.fromStepId) && validIds.has(ed.toStepId)
+        );
+      } else {
+        nextEdges = [];
+        for (let i = 0; i < normalizedSteps.length - 1; i++) {
+          nextEdges.push({
+            id: makeEdgeId(),
+            fromStepId: normalizedSteps[i].id,
+            toStepId: normalizedSteps[i + 1].id,
+            conditionType: 'always',
+            conditionValue: '',
+          });
+        }
+      }
+
+      const positionedSteps = ensureNodePositions(
+        normalizedSteps,
+        nextEdges
+      );
+      const needsAutoLayout = normalizedSteps.some(
+        (s) => typeof s.x !== 'number' || typeof s.y !== 'number'
+      );
+      const finalSteps = needsAutoLayout
+        ? autoLayoutWorkflow(normalizedSteps, nextEdges)
+        : positionedSteps;
+
       const payload: WorkflowDraftInput = {
         name: wfName.trim(),
         description: wfDesc.trim(),
-        steps: wfSteps.map((s, idx) => ({
-          id: s.id || makeStepId(),
-          agentId: s.agentId || agents[0]?.id || '',
-          label: s.label.trim() || `步骤 ${idx + 1}`,
-          instructionTemplate:
-            s.instructionTemplate.trim() || (idx === 0 ? '{{input}}' : '{{prev}}'),
-        })),
+        steps: finalSteps,
+        edges: nextEdges,
       };
       if (editingWorkflow) {
         await onUpdateWorkflow(editingWorkflow.id, payload);
         setSelectedId(editingWorkflow.id);
+        setDraftSteps(finalSteps);
+        setDraftEdges(nextEdges);
+        setGraphDirty(false);
       } else {
         const created = await onCreateWorkflow(payload);
         setSelectedId(created.id);
@@ -249,16 +377,34 @@ export function WorkflowsView({
     }
   };
 
-  const handleRunWorkflow = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleStopWorkflow = () => {
+    abortRef.current?.abort();
+  };
+
+  const executeWorkflowFromStep = async (
+    startIdx: number,
+    existingSteps?: StepRuntimeState[],
+    retryStepId?: string
+  ) => {
     if (!selectedWorkflow || !taskInput.trim() || running) return;
+    const activeSteps = draftSteps.length > 0 ? draftSteps : selectedWorkflow.steps;
+    const activeEdges = draftEdges;
+    const dagCheck = validateDag(activeSteps, activeEdges);
+    if (!dagCheck.valid) {
+      setRunError(dagCheck.cycleError || '工作流拓扑存在闭环依赖，请先修正连线。');
+      return;
+    }
+
     const prompt = taskInput.trim();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setRunning(true);
     setRunError('');
     setTotalLatencyMs(null);
-    setMode('run');
+    if (mode === 'history') setMode('canvas');
 
-    const preparedSteps = selectedWorkflow.steps.map((step, idx) => {
+    const preparedSteps = activeSteps.map((step, idx) => {
       const ag = agentMap.get(step.agentId) || agents[0];
       const attachedDocs = ag
         ? knowledgeDocs
@@ -269,6 +415,7 @@ export function WorkflowsView({
         ? customTools.filter((ct) => (ag.customToolIds || []).includes(ct.id))
         : [];
       return {
+        id: step.id,
         label: step.label || `步骤 ${idx + 1}`,
         agentName: ag?.name || 'Agent',
         model: ag?.model || 'gemini-helium',
@@ -281,68 +428,179 @@ export function WorkflowsView({
       };
     });
 
+    // Determine which steps can reuse cached output on retry
+    const retryTargetId = retryStepId || preparedSteps[startIdx]?.id || '';
+    const invalidIds = new Set<string>();
+    if ((startIdx > 0 || retryStepId) && retryTargetId) {
+      const queue = [retryTargetId];
+      invalidIds.add(retryTargetId);
+      while (queue.length > 0) {
+        const curr = queue.shift()!;
+        for (const outEdge of dagCheck.outgoingByStepId.get(curr) || []) {
+          if (!invalidIds.has(outEdge.toStepId)) {
+            invalidIds.add(outEdge.toStepId);
+            queue.push(outEdge.toStepId);
+          }
+        }
+      }
+    }
+
+    const initialOutputsByStepId: Record<string, string> = {};
     const collectedRecords: WorkflowRunStepRecord[] = [];
+    const reusingCache = invalidIds.size > 0 && Boolean(existingSteps);
+
+    if (reusingCache && existingSteps) {
+      for (const prev of existingSteps) {
+        if (prev.status === 'done' && !invalidIds.has(prev.stepId)) {
+          initialOutputsByStepId[prev.stepId] = prev.outputText;
+          collectedRecords.push({
+            stepIndex: prev.stepIndex,
+            stepId: prev.stepId,
+            label: prev.label,
+            agentName: prev.agentName,
+            status: 'done',
+            outputText: prev.outputText,
+            latencyMs: prev.latencyMs,
+            traceSteps: prev.traceSteps,
+            citations: prev.citations,
+          });
+        }
+      }
+    } else {
+      setEdgeRuntimeStatus({});
+    }
+
     setStepStates(
-      preparedSteps.map((s, idx) => ({
-        stepIndex: idx,
-        label: s.label,
-        agentName: s.agentName,
-        status: 'pending',
-        outputText: '',
-        latencyMs: 0,
-        traceSteps: [],
-        citations: [],
-      }))
+      preparedSteps.map((s, idx) => {
+        if (reusingCache && existingSteps) {
+          const prev = existingSteps.find((p) => p.stepId === s.id);
+          if (prev && prev.status === 'done' && !invalidIds.has(s.id)) {
+            return prev;
+          }
+        }
+        return {
+          stepId: s.id,
+          stepIndex: idx,
+          label: s.label,
+          agentName: s.agentName,
+          status: 'pending',
+          outputText: '',
+          latencyMs: 0,
+          traceSteps: [],
+          citations: [],
+        };
+      })
     );
 
     const startedAt = Date.now();
     let finalOutput = '';
     let streamError = '';
 
+    const matchStep = (item: StepRuntimeState, stepId: string, idx: number) =>
+      stepId ? item.stepId === stepId : item.stepIndex === idx;
+
     try {
       await consumeSsePost(
         '/api/workflow/run',
-        { input: prompt, steps: preparedSteps },
+        {
+          input: prompt,
+          steps: preparedSteps,
+          edges: activeEdges,
+          ...(reusingCache ? { initialOutputsByStepId } : {}),
+        },
         ({ event, data }) => {
           const payload = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
           const idx = typeof payload.stepIndex === 'number' ? payload.stepIndex : -1;
+          const sid = typeof payload.stepId === 'string' ? payload.stepId : '';
 
-          if (event === 'step.start' && idx >= 0) {
+          if (event === 'edge.status') {
+            const edgeId = typeof payload.edgeId === 'string' ? payload.edgeId : '';
+            const status = payload.status === 'skipped' ? 'skipped' : 'matched';
+            if (edgeId) {
+              setEdgeRuntimeStatus((prev) => ({ ...prev, [edgeId]: status }));
+            }
+          } else if (event === 'step.start' && (sid || idx >= 0)) {
+            const parallelCount =
+              typeof payload.parallelCount === 'number' ? payload.parallelCount : 1;
             setStepStates((prev) =>
-              prev.map((item) => (item.stepIndex === idx ? { ...item, status: 'running' } : item))
+              prev.map((item) =>
+                matchStep(item, sid, idx)
+                  ? { ...item, status: 'running', parallelCount }
+                  : item
+              )
             );
-          } else if (event === 'step.delta' && idx >= 0) {
+          } else if (event === 'step.delta' && (sid || idx >= 0)) {
             const text = typeof payload.text === 'string' ? payload.text : '';
             setStepStates((prev) =>
               prev.map((item) =>
-                item.stepIndex === idx
+                matchStep(item, sid, idx)
                   ? { ...item, status: 'running', outputText: item.outputText + text }
                   : item
               )
             );
-          } else if (event === 'step.trace' && idx >= 0) {
+          } else if (event === 'step.trace' && (sid || idx >= 0)) {
             const step = payload.step as TraceStep | undefined;
             if (step) {
               setStepStates((prev) =>
                 prev.map((item) =>
-                  item.stepIndex === idx
+                  matchStep(item, sid, idx)
                     ? { ...item, traceSteps: [...item.traceSteps, step].slice(0, 40) }
                     : item
                 )
               );
             }
-          } else if (event === 'step.citation' && idx >= 0) {
+          } else if (event === 'step.citation' && (sid || idx >= 0)) {
             const citation = payload.citation as CitationItem | undefined;
             if (citation) {
               setStepStates((prev) =>
                 prev.map((item) =>
-                  item.stepIndex === idx && !item.citations.some((c) => c.url === citation.url)
+                  matchStep(item, sid, idx) &&
+                  !item.citations.some((c) => c.url === citation.url)
                     ? { ...item, citations: [...item.citations, citation].slice(0, 20) }
                     : item
                 )
               );
             }
-          } else if (event === 'step.complete' && idx >= 0) {
+          } else if (event === 'step.skipped' && (sid || idx >= 0)) {
+            const reason =
+              typeof payload.reason === 'string' ? payload.reason : '分支条件未命中，已跳过';
+            const nextRec: WorkflowRunStepRecord = {
+              stepIndex: idx >= 0 ? idx : 0,
+              ...(sid ? { stepId: sid } : {}),
+              label:
+                typeof payload.label === 'string'
+                  ? payload.label
+                  : preparedSteps[idx]?.label || `步骤 ${idx + 1}`,
+              agentName:
+                typeof payload.agentName === 'string'
+                  ? payload.agentName
+                  : preparedSteps[idx]?.agentName || 'Agent',
+              status: 'skipped',
+              outputText: reason,
+              latencyMs: 0,
+              traceSteps: [],
+              citations: [],
+            };
+            const existingPos = collectedRecords.findIndex((r) =>
+              sid ? r.stepId === sid : r.stepIndex === idx
+            );
+            if (existingPos >= 0) collectedRecords[existingPos] = nextRec;
+            else collectedRecords.push(nextRec);
+
+            setStepStates((prev) =>
+              prev.map((item) =>
+                matchStep(item, sid, idx)
+                  ? { ...item, status: 'skipped', outputText: reason, latencyMs: 0 }
+                  : item
+              )
+            );
+          } else if (event === 'step.error' && (sid || idx >= 0)) {
+            setStepStates((prev) =>
+              prev.map((item) =>
+                matchStep(item, sid, idx) ? { ...item, status: 'error' } : item
+              )
+            );
+          } else if (event === 'step.complete' && (sid || idx >= 0)) {
             const outputText = typeof payload.outputText === 'string' ? payload.outputText : '';
             const latencyMs = typeof payload.latencyMs === 'number' ? payload.latencyMs : 0;
             const traceSteps = Array.isArray(payload.traceSteps)
@@ -351,9 +609,13 @@ export function WorkflowsView({
             const citations = Array.isArray(payload.citations)
               ? (payload.citations as CitationItem[])
               : [];
-            collectedRecords.push({
-              stepIndex: idx,
-              label: typeof payload.label === 'string' ? payload.label : preparedSteps[idx]?.label || `步骤 ${idx + 1}`,
+            const nextRec: WorkflowRunStepRecord = {
+              stepIndex: idx >= 0 ? idx : 0,
+              ...(sid ? { stepId: sid } : {}),
+              label:
+                typeof payload.label === 'string'
+                  ? payload.label
+                  : preparedSteps[idx]?.label || `步骤 ${idx + 1}`,
               agentName:
                 typeof payload.agentName === 'string'
                   ? payload.agentName
@@ -363,10 +625,16 @@ export function WorkflowsView({
               latencyMs,
               traceSteps,
               citations,
-            });
+            };
+            const existingPos = collectedRecords.findIndex((r) =>
+              sid ? r.stepId === sid : r.stepIndex === idx
+            );
+            if (existingPos >= 0) collectedRecords[existingPos] = nextRec;
+            else collectedRecords.push(nextRec);
+
             setStepStates((prev) =>
               prev.map((item) =>
-                item.stepIndex === idx
+                matchStep(item, sid, idx)
                   ? {
                       ...item,
                       status: 'done',
@@ -385,6 +653,9 @@ export function WorkflowsView({
                 ? payload.totalLatencyMs
                 : Date.now() - startedAt;
             setTotalLatencyMs(latency);
+            const orderedRecords = [...collectedRecords].sort(
+              (a, b) => a.stepIndex - b.stepIndex
+            );
             void onRecordWorkflowRun({
               workflow: selectedWorkflow,
               prompt,
@@ -406,10 +677,10 @@ export function WorkflowsView({
               inputPrompt: prompt,
               status: 'success',
               totalLatencyMs: latency,
-              stepCount: collectedRecords.length,
+              stepCount: orderedRecords.length,
               finalOutputPreview: finalOutput.slice(0, 1000),
               errorMessage: '',
-              steps: collectedRecords,
+              steps: orderedRecords,
             }).then((saved) => {
               if (saved && typeof saved === 'object' && 'id' in saved) {
                 setSelectedRunId(saved.id);
@@ -418,11 +689,17 @@ export function WorkflowsView({
           } else if (event === 'workflow.error') {
             streamError = typeof payload.message === 'string' ? payload.message : '工作流执行失败';
             setRunError(streamError);
+            const errStepId = typeof payload.stepId === 'string' ? payload.stepId : '';
             setStepStates((prev) =>
-              prev.map((item) => (item.status === 'running' ? { ...item, status: 'error' } : item))
+              prev.map((item) =>
+                item.status === 'running' || (errStepId && item.stepId === errStepId)
+                  ? { ...item, status: 'error' }
+                  : item
+              )
             );
           }
-        }
+        },
+        controller.signal
       );
 
       if (streamError) {
@@ -451,18 +728,25 @@ export function WorkflowsView({
         });
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '工作流执行失败';
+      const isAbort = err instanceof DOMException && err.name === 'AbortError';
+      const msg = isAbort
+        ? '已手动停止运行，可从中断步骤继续重试。'
+        : err instanceof Error
+          ? err.message
+          : '工作流执行失败';
       const latency = Date.now() - startedAt;
       setRunError(msg);
       setStepStates((prev) =>
-        prev.map((item) => (item.status === 'running' ? { ...item, status: 'error' } : item))
+        prev.map((item) =>
+          item.status === 'running' ? { ...item, status: 'error' } : item
+        )
       );
       void onRecordWorkflowRun({
         workflow: selectedWorkflow,
         prompt,
         finalOutput: '',
         status: 'error',
-        errorMessage: msg,
+        errorMessage: isAbort ? '已手动停止运行' : msg,
         toolsUsed: [],
         toolCallCount: 0,
         citationCount: 0,
@@ -476,12 +760,18 @@ export function WorkflowsView({
         totalLatencyMs: latency,
         stepCount: collectedRecords.length,
         finalOutputPreview: '',
-        errorMessage: msg,
+        errorMessage: isAbort ? '已手动停止运行' : msg,
         steps: collectedRecords,
       });
     } finally {
       setRunning(false);
+      abortRef.current = null;
     }
+  };
+
+  const handleRunWorkflow = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeWorkflowFromStep(0);
   };
 
   if (agents.length === 0) {
@@ -515,18 +805,46 @@ export function WorkflowsView({
     <div className="h-[calc(100vh-4rem)] flex flex-col lg:flex-row overflow-hidden bg-slate-50 dark:bg-slate-950">
       {/* Left Workflow List */}
       <aside className="w-full lg:w-72 xl:w-80 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col shrink-0">
-        <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-          <span className="text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums">
-            共 {workflows.length} 条工作流
-          </span>
-          <button
-            type="button"
-            onClick={openCreateEditor}
-            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>新建工作流</span>
-          </button>
+        <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+              共 {workflows.length} 条工作流
+            </span>
+            <button
+              type="button"
+              onClick={openCreateEditor}
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>新建工作流</span>
+            </button>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={handleJsonFileChange}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => importInputRef.current?.click()}
+              className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap"
+            >
+              <Upload className="w-3 h-3" />
+              <span>导入 JSON</span>
+            </button>
+            <button
+              type="button"
+              disabled={workflows.length === 0}
+              onClick={onExportWorkflows}
+              className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-45 transition-colors whitespace-nowrap"
+            >
+              <FileJson className="w-3 h-3" />
+              <span>导出 JSON</span>
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 max-h-48 lg:max-h-none">
@@ -547,6 +865,8 @@ export function WorkflowsView({
             workflows.map((wf) => {
               const active = selectedWorkflow?.id === wf.id;
               const runCount = workflowRuns.filter((r) => r.workflowId === wf.id).length;
+              const wfEdges = deriveWorkflowEdges(wf.steps, wf.edges);
+              const wfSummary = getTopologySummary(wf.steps, wfEdges);
               return (
                 <button
                   key={wf.id}
@@ -554,6 +874,7 @@ export function WorkflowsView({
                   onClick={() => {
                     setSelectedId(wf.id);
                     setStepStates([]);
+                    setEdgeRuntimeStatus({});
                     setRunError('');
                     setTotalLatencyMs(null);
                     setSelectedRunId(null);
@@ -570,7 +891,7 @@ export function WorkflowsView({
                     {wf.name}
                   </div>
                   <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums truncate">
-                    {wf.steps.length} 个串联步骤
+                    {wf.steps.length} 节点 · {wfSummary.maxParallel > 1 ? `并行×${wfSummary.maxParallel}` : wfSummary.conditionalCount > 0 ? '条件分支' : '串行'}
                     {runCount > 0 ? ` · ${runCount} 条历史` : ''}
                   </div>
                 </button>
@@ -600,7 +921,7 @@ export function WorkflowsView({
             </button>
           </div>
         ) : (
-          <div className="max-w-5xl mx-auto space-y-6">
+          <div className={`${mode === 'canvas' ? 'max-w-7xl' : 'max-w-5xl'} mx-auto space-y-5`}>
             {/* Header */}
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
@@ -664,6 +985,21 @@ export function WorkflowsView({
                   <button
                     type="button"
                     onClick={() => {
+                      setMode('canvas');
+                      setIsPlaying(false);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      mode === 'canvas'
+                        ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    <GitBranch className="w-3.5 h-3.5" />
+                    <span>画布拓扑</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
                       setMode('run');
                       setIsPlaying(false);
                     }}
@@ -673,7 +1009,7 @@ export function WorkflowsView({
                         : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                     }`}
                   >
-                    运行与编排
+                    运行与列表
                   </button>
                   <button
                     type="button"
@@ -692,27 +1028,29 @@ export function WorkflowsView({
                   </button>
                 </div>
 
-                {/* Pipeline Flow Strip */}
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600 dark:text-slate-400">
-                  {selectedWorkflow.steps.map((step, idx) => {
-                    const ag = agentMap.get(step.agentId);
-                    return (
-                      <div key={step.id || idx} className="inline-flex items-center gap-1.5">
-                        <span className="font-mono text-blue-700 dark:text-blue-400 tabular-nums">
-                          {String(idx + 1).padStart(2, '0')}.
-                        </span>
-                        <span className="font-medium text-slate-800 dark:text-slate-200">
-                          {step.label}
-                        </span>
-                        <span className="text-slate-400">({ag?.name || '已删除'})</span>
-                        {idx < selectedWorkflow.steps.length - 1 && (
-                          <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">
-                            →
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })}
+                {/* Topology Summary Strip */}
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-600 dark:text-slate-400">
+                  <span className="inline-flex items-center gap-1 font-medium text-slate-800 dark:text-slate-200">
+                    <GitBranch className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
+                    <span>{activeTopologySummary.modeLabel}</span>
+                  </span>
+                  <span className="text-slate-300 dark:text-slate-600">·</span>
+                  <span className="font-mono text-[11px] tabular-nums">
+                    {draftSteps.length} 节点 / {draftEdges.length} 连线
+                  </span>
+                  {activeTopologySummary.conditionalCount > 0 && (
+                    <>
+                      <span className="text-slate-300 dark:text-slate-600">·</span>
+                      <span className="text-amber-700 dark:text-amber-400 font-medium tabular-nums">
+                        {activeTopologySummary.conditionalCount} 条条件分支
+                      </span>
+                    </>
+                  )}
+                  {graphDirty && (
+                    <span className="text-[11px] font-medium text-blue-700 dark:text-blue-400">
+                      · 拓扑未保存
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
@@ -960,19 +1298,27 @@ export function WorkflowsView({
                                       <span className="text-slate-400 truncate">
                                         · {st.agentName}
                                       </span>
+                                      {st.status === 'skipped' && (
+                                        <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 shrink-0">
+                                          <SkipForward className="w-2.5 h-2.5" />
+                                          <span>已跳过</span>
+                                        </span>
+                                      )}
                                     </div>
                                     <span className="font-mono text-slate-600 dark:text-slate-300 tabular-nums shrink-0">
-                                      {st.latencyMs} ms ({sharePct}%)
+                                      {st.status === 'skipped' ? '—' : `${st.latencyMs} ms (${sharePct}%)`}
                                     </span>
                                   </div>
                                   <div className="h-2 w-full bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
                                     <div
                                       className={`h-full rounded-full transition-all ${
-                                        active
-                                          ? 'bg-blue-700 dark:bg-blue-500'
-                                          : 'bg-slate-400 dark:bg-slate-600'
+                                        st.status === 'skipped'
+                                          ? 'bg-slate-200 dark:bg-slate-700'
+                                          : active
+                                            ? 'bg-blue-700 dark:bg-blue-500'
+                                            : 'bg-slate-400 dark:bg-slate-600'
                                       }`}
-                                      style={{ width: `${widthPct}%` }}
+                                      style={{ width: `${st.status === 'skipped' ? 0 : widthPct}%` }}
                                     />
                                   </div>
                                 </button>
@@ -1060,14 +1406,25 @@ export function WorkflowsView({
                         ? `工作流已完成 · 总耗时 ${totalLatencyMs} ms · 已自动归档至「历史与回放」`
                         : '点击运行后将实时流式输出每个步骤，并自动保存执行历史与耗时'}
                     </span>
-                    <button
-                      type="submit"
-                      disabled={running || !taskInput.trim()}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Play className="w-4 h-4" />
-                      <span>{running ? '执行中...' : '运行工作流'}</span>
-                    </button>
+                    {running ? (
+                      <button
+                        type="button"
+                        onClick={handleStopWorkflow}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-900 rounded-lg hover:bg-red-100 dark:hover:bg-red-900/60 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Square className="w-3.5 h-3.5 fill-current" />
+                        <span>停止运行</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="submit"
+                        disabled={!taskInput.trim()}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Play className="w-4 h-4" />
+                        <span>运行工作流</span>
+                      </button>
+                    )}
                   </div>
                 </form>
 
@@ -1077,18 +1434,43 @@ export function WorkflowsView({
                   </div>
                 )}
 
+                {/* Visual DAG Node Canvas */}
+                {mode === 'canvas' && (
+                  <WorkflowCanvas
+                    agents={agents}
+                    steps={draftSteps}
+                    edges={draftEdges}
+                    stepStates={stepStates}
+                    edgeRuntimeStatus={edgeRuntimeStatus}
+                    running={running}
+                    dirty={graphDirty}
+                    saving={savingGraph}
+                    onChangeGraph={(nextSteps, nextEdges) => {
+                      setDraftSteps(nextSteps);
+                      setDraftEdges(nextEdges);
+                      setGraphDirty(true);
+                    }}
+                    onSaveGraph={handleSaveGraph}
+                    onRetryStep={(stepId, stepIndex) => {
+                      void executeWorkflowFromStep(stepIndex, stepStates, stepId);
+                    }}
+                  />
+                )}
+
                 {/* Live Multi-Step Output Timeline */}
                 {stepStates.length > 0 && (
                   <div className="space-y-4">
                     {stepStates.map((st) => (
                       <div
-                        key={st.stepIndex}
+                        key={st.stepId || st.stepIndex}
                         className={`bg-white dark:bg-slate-900 border rounded-xl overflow-hidden transition-colors ${
                           st.status === 'running'
                             ? 'border-blue-300 dark:border-blue-700'
                             : st.status === 'error'
                               ? 'border-red-200 dark:border-red-900'
-                              : 'border-slate-200 dark:border-slate-800'
+                              : st.status === 'skipped'
+                                ? 'border-slate-200 dark:border-slate-800 border-dashed opacity-75'
+                                : 'border-slate-200 dark:border-slate-800'
                         }`}
                       >
                         <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 flex items-center justify-between gap-4">
@@ -1103,6 +1485,11 @@ export function WorkflowsView({
                             <span className="text-xs text-slate-600 dark:text-slate-400 truncate">
                               {st.agentName}
                             </span>
+                            {st.parallelCount && st.parallelCount > 1 && (
+                              <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 shrink-0 tabular-nums">
+                                并行×{st.parallelCount}
+                              </span>
+                            )}
                           </div>
                           <div className="text-xs font-medium shrink-0 tabular-nums flex items-center gap-2">
                             {st.status === 'pending' && (
@@ -1113,8 +1500,34 @@ export function WorkflowsView({
                                 流式执行中...
                               </span>
                             )}
+                            {st.status === 'skipped' && (
+                              <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                                <SkipForward className="w-3.5 h-3.5" />
+                                <span>已跳过 · 分支未命中</span>
+                              </span>
+                            )}
                             {st.status === 'error' && (
-                              <span className="text-red-700 dark:text-red-400">执行失败</span>
+                              <div className="flex items-center gap-2">
+                                <span className="text-red-700 dark:text-red-400">
+                                  已中断 / 失败
+                                </span>
+                                {!running && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void executeWorkflowFromStep(
+                                        st.stepIndex,
+                                        stepStates,
+                                        st.stepId
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-900 rounded-md hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors whitespace-nowrap"
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                    <span>从该节点重试</span>
+                                  </button>
+                                )}
+                              </div>
                             )}
                             {st.status === 'done' && (
                               <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">

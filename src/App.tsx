@@ -61,14 +61,26 @@ import {
 } from './lib/firestoreService';
 import { consumeSsePost } from './lib/sse';
 import {
+  buildAgentsExport,
+  buildEvalSuitesExport,
+  buildWorkflowsExport,
+  downloadJsonFile,
+  parseAgentsImport,
+  parseEvalSuitesImport,
+  parseWorkflowsImport,
+} from './lib/configPortability';
+import {
   AgentConfig,
   AgentDraftInput,
   AgentVersion,
+  ChatAttachmentMeta,
+  ChatAttachmentPayload,
   ChatMessage,
   CitationItem,
   ConversationSummary,
   CustomTool,
   CustomToolDraftInput,
+  EvalCase,
   EvalRun,
   EvalSuite,
   EvalSuiteDraftInput,
@@ -456,6 +468,51 @@ function WorkspaceApp() {
     }
   };
 
+  // --- JSON Config Portability (Agents / Workflows / Eval Suites) ---
+  const handleExportAgents = () => {
+    if (agents.length === 0) return;
+    downloadJsonFile('lingshu-agents-export.json', buildAgentsExport(agents));
+    showToast(`已导出 ${agents.length} 个 Agent 配置`);
+  };
+
+  const handleImportAgents = async (rawJson: string) => {
+    if (!user) return;
+    const { items, error } = parseAgentsImport(rawJson);
+    if (error) {
+      showToast(error);
+      return;
+    }
+    const createdList: AgentConfig[] = [];
+    for (const draft of items) {
+      try {
+        const created = await createAgent(user.uid, draft);
+        createdList.push(created);
+        try {
+          await createAgentVersion(user.uid, created.id, {
+            versionNumber: 1,
+            note: '从 JSON 导入',
+            systemInstruction: draft.systemInstruction,
+            model: draft.model,
+            thinkingLevel: draft.thinkingLevel,
+            enabledTools: draft.enabledTools,
+            customToolIds: [],
+          });
+        } catch {
+          // Non-blocking snapshot failure
+        }
+      } catch {
+        // Continue remaining items
+      }
+    }
+    if (createdList.length > 0) {
+      setAgents((prev) => [...createdList, ...prev]);
+      if (!activeAgentId) setActiveAgentId(createdList[0].id);
+      showToast(`已从 JSON 导入 ${createdList.length} 个 Agent`);
+    } else {
+      showToast('导入失败，请检查数据格式或权限。');
+    }
+  };
+
   // --- Workflow CRUD ---
   const handleCreateWorkflow = async (input: WorkflowDraftInput) => {
     if (!user) throw new Error('未登录');
@@ -524,6 +581,43 @@ function WorkspaceApp() {
     showToast('已删除工作流回放记录');
   };
 
+  const handleExportWorkflows = () => {
+    if (workflows.length === 0) return;
+    downloadJsonFile(
+      'lingshu-workflows-export.json',
+      buildWorkflowsExport(workflows, agents)
+    );
+    showToast(`已导出 ${workflows.length} 条协作工作流`);
+  };
+
+  const handleImportWorkflows = async (rawJson: string) => {
+    if (!user) return;
+    const { items, unmatchedCount, error } = parseWorkflowsImport(rawJson, agents);
+    if (error) {
+      showToast(error);
+      return;
+    }
+    const createdList: WorkflowConfig[] = [];
+    for (const draft of items) {
+      try {
+        const created = await createWorkflow(user.uid, draft);
+        createdList.push(created);
+      } catch {
+        // Continue remaining items
+      }
+    }
+    if (createdList.length > 0) {
+      setWorkflows((prev) => [...createdList, ...prev]);
+      showToast(
+        unmatchedCount > 0
+          ? `已导入 ${createdList.length} 条工作流（${unmatchedCount} 个步骤未匹配同名 Agent，已回退默认 Agent）`
+          : `已导入 ${createdList.length} 条协作工作流`
+      );
+    } else {
+      showToast('导入工作流失败，请稍后重试。');
+    }
+  };
+
   // --- Custom Webhook Tools CRUD ---
   const handleCreateCustomTool = async (input: CustomToolDraftInput) => {
     if (!user) throw new Error('未登录');
@@ -582,6 +676,76 @@ function WorkspaceApp() {
     await deleteEvalRun(runId);
     setEvalRuns((prev) => prev.filter((r) => r.id !== runId));
     showToast('已删除评测记录');
+  };
+
+  const handleAddEvalCase = async (suiteId: string, newCase: Omit<EvalCase, 'id'>) => {
+    const suite = evalSuites.find((s) => s.id === suiteId);
+    if (!suite) throw new Error('目标评测集不存在。');
+    if (suite.cases.length >= 25) {
+      throw new Error('单个评测集最多支持 25 条用例，请新建评测集。');
+    }
+    const caseEntry: EvalCase = {
+      id: `case_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      ...newCase,
+    };
+    const nextInput: EvalSuiteDraftInput = {
+      name: suite.name,
+      description: suite.description,
+      cases: [...suite.cases, caseEntry],
+    };
+    await updateEvalSuite(suiteId, nextInput);
+    setEvalSuites((prev) =>
+      prev.map((s) => (s.id === suiteId ? { ...s, cases: nextInput.cases } : s))
+    );
+    showToast(`已将用例加入「${suite.name}」`);
+  };
+
+  const handleCreateEvalSuiteWithCase = async (
+    name: string,
+    newCase: Omit<EvalCase, 'id'>
+  ) => {
+    if (!user) throw new Error('未登录');
+    const caseEntry: EvalCase = {
+      id: `case_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      ...newCase,
+    };
+    const created = await createEvalSuite(user.uid, {
+      name: name.slice(0, 80),
+      description: '从对话调试一键转存的回归评测集。',
+      cases: [caseEntry],
+    });
+    setEvalSuites((prev) => [created, ...prev]);
+    showToast(`已创建评测集「${created.name}」并添加用例`);
+  };
+
+  const handleExportEvalSuites = () => {
+    if (evalSuites.length === 0) return;
+    downloadJsonFile('lingshu-evals-export.json', buildEvalSuitesExport(evalSuites));
+    showToast(`已导出 ${evalSuites.length} 个评测集`);
+  };
+
+  const handleImportEvalSuites = async (rawJson: string) => {
+    if (!user) return;
+    const { items, error } = parseEvalSuitesImport(rawJson);
+    if (error) {
+      showToast(error);
+      return;
+    }
+    const createdList: EvalSuite[] = [];
+    for (const draft of items) {
+      try {
+        const created = await createEvalSuite(user.uid, draft);
+        createdList.push(created);
+      } catch {
+        // Continue remaining items
+      }
+    }
+    if (createdList.length > 0) {
+      setEvalSuites((prev) => [...createdList, ...prev]);
+      showToast(`已导入 ${createdList.length} 个评测集`);
+    } else {
+      showToast('导入评测集失败，请稍后重试。');
+    }
   };
 
   // --- Knowledge Base CRUD ---
@@ -678,7 +842,11 @@ function WorkspaceApp() {
   const runMessageStream = async (
     text: string,
     baseHistory: ChatMessage[],
-    options?: { skipUserSave?: boolean; overrideConvId?: string | null }
+    options?: {
+      skipUserSave?: boolean;
+      overrideConvId?: string | null;
+      attachments?: ChatAttachmentPayload[];
+    }
   ) => {
     if (!user || sendingMessage) return;
     const agent = agents.find((a) => a.id === activeAgentId) || agents[0];
@@ -707,6 +875,28 @@ function WorkspaceApp() {
     const collectedCitations: CitationItem[] = [];
     let collectedKbCitations: KnowledgeCitation[] = [];
 
+    const attachmentMeta: ChatAttachmentMeta[] | undefined =
+      options?.attachments && options.attachments.length > 0
+        ? options.attachments.slice(0, 3).map((a) => ({
+            name: a.name,
+            mimeType: a.mimeType,
+            kind: a.kind,
+            sizeBytes: a.sizeBytes,
+          }))
+        : undefined;
+
+    const attachmentRequestPayload =
+      options?.attachments && options.attachments.length > 0
+        ? options.attachments.slice(0, 3).map((a) => ({
+            name: a.name,
+            mimeType: a.mimeType,
+            kind: a.kind,
+            sizeBytes: a.sizeBytes,
+            ...(a.dataBase64 ? { dataBase64: a.dataBase64 } : {}),
+            ...(a.textContent !== undefined ? { textContent: a.textContent } : {}),
+          }))
+        : undefined;
+
     try {
       if (!convId) {
         const createdConv = await createConversation(user.uid, agent, text.slice(0, 36));
@@ -732,6 +922,7 @@ function WorkspaceApp() {
           latencyMs: 0,
           citations: [],
           traceSteps: [],
+          ...(attachmentMeta ? { attachments: attachmentMeta } : {}),
         });
         setMessages([...baseHistory, savedUserMsg]);
         currentCount = baseHistory.length + 1;
@@ -771,6 +962,7 @@ function WorkspaceApp() {
           customTools: attachedCustomTools,
           history: historyPayload,
           prompt: text,
+          ...(attachmentRequestPayload ? { attachments: attachmentRequestPayload } : {}),
         },
         ({ event, data }) => {
           const payload = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
@@ -941,8 +1133,11 @@ function WorkspaceApp() {
     }
   };
 
-  const handleSendMessage = async (text: string) => {
-    await runMessageStream(text, messages);
+  const handleSendMessage = async (
+    text: string,
+    attachments?: ChatAttachmentPayload[]
+  ) => {
+    await runMessageStream(text, messages, { attachments });
   };
 
   const handleEditAndResend = async (messageId: string, newText: string) => {
@@ -1168,6 +1363,8 @@ function WorkspaceApp() {
               onDelete={handleDeleteAgent}
               onChat={handleOpenChatWithAgent}
               onImportTemplates={handleImportTemplates}
+              onExportAgents={handleExportAgents}
+              onImportAgents={handleImportAgents}
             />
           )}
 
@@ -1186,6 +1383,8 @@ function WorkspaceApp() {
               onDeleteWorkflowRun={handleDeleteWorkflowRun}
               onRecordWorkflowRun={handleRecordWorkflowRun}
               onGoToAgents={() => setSection('agents')}
+              onExportWorkflows={handleExportWorkflows}
+              onImportWorkflows={handleImportWorkflows}
             />
           )}
 
@@ -1193,6 +1392,7 @@ function WorkspaceApp() {
             <PlaygroundView
               agents={agents}
               knowledgeDocs={knowledgeDocs}
+              evalSuites={evalSuites}
               conversations={conversations}
               activeAgentId={activeAgentId}
               activeConversationId={activeConversationId}
@@ -1216,8 +1416,11 @@ function WorkspaceApp() {
               onStopGeneration={handleStopGeneration}
               onEditAndResend={handleEditAndResend}
               onRetryLastResponse={handleRetryLastResponse}
+              onAddEvalCase={handleAddEvalCase}
+              onCreateEvalSuiteWithCase={handleCreateEvalSuiteWithCase}
               onEditAgent={(agent) => void openEditorForAgent(agent)}
               onGoToAgents={() => setSection('agents')}
+              onGoToEvals={() => setSection('evals')}
             />
           )}
 
@@ -1235,6 +1438,8 @@ function WorkspaceApp() {
               onCreateEvalRun={handleCreateEvalRun}
               onDeleteEvalRun={handleDeleteEvalRun}
               onGoToAgents={() => setSection('agents')}
+              onExportSuites={handleExportEvalSuites}
+              onImportSuites={handleImportEvalSuites}
             />
           )}
 

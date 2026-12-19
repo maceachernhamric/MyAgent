@@ -7,6 +7,12 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { retrieveRelevantChunks, type RetrievedChunk } from './src/lib/kbRetrieval.ts';
+import {
+  deriveWorkflowEdges,
+  evaluateEdgeCondition,
+  validateDag,
+} from './src/lib/workflowGraph.ts';
+import type { WorkflowEdge, WorkflowStep } from './src/types/agent.ts';
 
 dotenv.config();
 
@@ -755,7 +761,52 @@ interface AgentExecutionParams {
   customTools?: unknown;
   knowledgeDocs?: unknown;
   history?: unknown;
+  attachments?: unknown;
   prompt: string;
+}
+
+const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+
+function buildUserContentBlocks(prompt: string, rawAttachments: unknown): Array<Record<string, unknown>> {
+  const blocks: Array<Record<string, unknown>> = [];
+  if (Array.isArray(rawAttachments)) {
+    for (const raw of rawAttachments.slice(0, 3)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const att = raw as Record<string, unknown>;
+      const kind = typeof att.kind === 'string' ? att.kind : '';
+      const name = typeof att.name === 'string' ? att.name.slice(0, 120) : '附件';
+      const mimeType = typeof att.mimeType === 'string' ? att.mimeType : '';
+      if (kind === 'image' && ALLOWED_IMAGE_MIMES.has(mimeType) && typeof att.dataBase64 === 'string') {
+        const b64 = att.dataBase64.trim();
+        if (b64.length > 0 && b64.length <= 6_000_000) {
+          blocks.push({
+            type: 'image',
+            mime_type: mimeType,
+            data: b64,
+          });
+        }
+      } else if (kind === 'pdf' && mimeType === 'application/pdf' && typeof att.dataBase64 === 'string') {
+        const b64 = att.dataBase64.trim();
+        if (b64.length > 0 && b64.length <= 7_500_000) {
+          blocks.push({
+            type: 'document',
+            mime_type: 'application/pdf',
+            data: b64,
+          });
+        }
+      } else if (kind === 'text' && typeof att.textContent === 'string') {
+        const txt = att.textContent.slice(0, 24000).trim();
+        if (txt) {
+          blocks.push({
+            type: 'text',
+            text: `【附件文件：${name}】\n${txt}`,
+          });
+        }
+      }
+    }
+  }
+  blocks.push({ type: 'text', text: prompt });
+  return blocks;
 }
 
 interface AgentExecutionResult {
@@ -886,7 +937,7 @@ function normalizeAgentConfig(params: AgentExecutionParams) {
   }
   turnInput.push({
     type: 'user_input',
-    content: [{ type: 'text', text: params.prompt }],
+    content: buildUserContentBlocks(params.prompt, params.attachments),
   });
 
   return {
@@ -1214,7 +1265,7 @@ async function executeAgentLoop(
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '20mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok' });
@@ -1284,6 +1335,7 @@ async function startServer() {
         customTools: body.customTools,
         knowledgeDocs: body.knowledgeDocs,
         history: body.history,
+        attachments: body.attachments,
         prompt,
       });
       res.json(result);
@@ -1318,6 +1370,7 @@ async function startServer() {
           customTools: body.customTools,
           knowledgeDocs: body.knowledgeDocs,
           history: body.history,
+          attachments: body.attachments,
           prompt,
         },
         {
@@ -1337,12 +1390,16 @@ async function startServer() {
     }
   });
 
-  // Sequential Multi-Agent Collaboration Workflow runner (SSE)
+  // Multi-Agent Collaboration Workflow runner (SSE) — supports serial, parallel DAG waves, branch conditions, cancel & retry
   app.post('/api/workflow/run', async (req, res) => {
     const startedAt = Date.now();
     const body = req.body as {
       input?: unknown;
       steps?: unknown;
+      edges?: unknown;
+      startStepIndex?: unknown;
+      initialPrevOutput?: unknown;
+      initialOutputsByStepId?: unknown;
     };
     const userInput = typeof body?.input === 'string' ? body.input.trim() : '';
     if (!userInput) {
@@ -1360,83 +1417,416 @@ async function startServer() {
       return;
     }
 
-    initSseHeaders(res);
-    let previousOutput = '';
+    const normalizedSteps = rawSteps.map((raw, idx) => {
+      const s = (raw || {}) as Record<string, unknown>;
+      const id =
+        typeof s.id === 'string' && s.id.trim()
+          ? s.id.trim().slice(0, 64)
+          : `step_idx_${idx}`;
+      const label =
+        typeof s.label === 'string' && s.label.trim() ? s.label.trim() : `步骤 ${idx + 1}`;
+      const agentName = typeof s.agentName === 'string' ? s.agentName : 'Agent';
+      return {
+        idx,
+        id,
+        label,
+        agentName,
+        raw: s,
+      };
+    });
+
+    const hasExplicitEdges = Array.isArray(body?.edges);
+    const graphSteps: WorkflowStep[] = normalizedSteps.map((ns) => ({
+      id: ns.id,
+      agentId: '',
+      label: ns.label,
+      instructionTemplate:
+        typeof ns.raw.instructionTemplate === 'string' ? ns.raw.instructionTemplate : '',
+    }));
+    const rawEdges = hasExplicitEdges ? (body.edges as WorkflowEdge[]).slice(0, 24) : undefined;
+    const dagEdges = deriveWorkflowEdges(graphSteps, rawEdges);
+    const dagCheck = validateDag(graphSteps, dagEdges);
+
+    if (!dagCheck.valid) {
+      res.status(400).json({ error: dagCheck.cycleError || '工作流连线存在闭环错误。' });
+      return;
+    }
+
     const totalToolsUsed = new Set<string>();
     let totalToolCalls = 0;
     let totalCitations = 0;
 
+    initSseHeaders(res);
+    let clientClosed = false;
+    req.on('close', () => {
+      clientClosed = true;
+    });
+
+    // Legacy sequential fallback when edges are absent and no initialOutputsByStepId map passed
+    const useDagMode =
+      hasExplicitEdges ||
+      (body?.initialOutputsByStepId && typeof body.initialOutputsByStepId === 'object');
+
     try {
-      for (let i = 0; i < rawSteps.length; i++) {
-        const s = rawSteps[i] as Record<string, unknown>;
-        const label = typeof s.label === 'string' && s.label.trim() ? s.label.trim() : `步骤 ${i + 1}`;
-        const agentName = typeof s.agentName === 'string' ? s.agentName : 'Agent';
-        const template =
-          typeof s.instructionTemplate === 'string' && s.instructionTemplate.trim()
-            ? s.instructionTemplate
-            : i === 0
-              ? '{{input}}'
-              : '原始任务：\n{{input}}\n\n请基于上一阶段的输出继续推进：\n{{prev}}';
+      if (!useDagMode) {
+        const startStepIndex =
+          typeof body?.startStepIndex === 'number' &&
+          Number.isInteger(body.startStepIndex) &&
+          body.startStepIndex >= 0 &&
+          body.startStepIndex < normalizedSteps.length
+            ? body.startStepIndex
+            : 0;
 
-        const stepPrompt = template
-          .replace(/\{\{input\}\}/g, userInput)
-          .replace(/\{\{prev\}\}/g, previousOutput || '（无上一阶段输出）')
-          .slice(0, 15000);
+        let previousOutput =
+          typeof body?.initialPrevOutput === 'string' ? body.initialPrevOutput.slice(0, 15000) : '';
 
-        writeSse(res, 'step.start', {
-          stepIndex: i,
-          label,
-          agentName,
-          promptPreview: truncateStr(stepPrompt, 300),
-        });
+        for (let i = startStepIndex; i < normalizedSteps.length; i++) {
+          if (clientClosed) break;
+          const ns = normalizedSteps[i];
+          const s = ns.raw;
+          const template =
+            typeof s.instructionTemplate === 'string' && s.instructionTemplate.trim()
+              ? s.instructionTemplate
+              : i === 0
+                ? '{{input}}'
+                : '原始任务：\n{{input}}\n\n请基于上一阶段的输出继续推进：\n{{prev}}';
 
-        const stepResult = await executeAgentLoop(
-          {
-            model: s.model,
-            thinkingLevel: s.thinkingLevel,
-            systemInstruction: s.systemInstruction,
-            enabledTools: s.enabledTools,
-            customTools: s.customTools,
-            knowledgeDocs: s.knowledgeDocs,
-            prompt: stepPrompt,
-          },
-          {
-            onDelta: (text) => writeSse(res, 'step.delta', { stepIndex: i, text }),
-            onTrace: (step) => writeSse(res, 'step.trace', { stepIndex: i, step }),
-            onCitation: (citation) => writeSse(res, 'step.citation', { stepIndex: i, citation }),
-          }
-        );
+          const stepPrompt = template
+            .replace(/\{\{input\}\}/g, userInput)
+            .replace(/\{\{prev\}\}/g, previousOutput || '（无上一阶段输出）')
+            .slice(0, 15000);
 
-        previousOutput = stepResult.outputText;
-        for (const t of stepResult.toolsUsed) totalToolsUsed.add(t);
-        totalToolCalls += stepResult.toolCallCount;
-        totalCitations += stepResult.citations.length;
+          writeSse(res, 'step.start', {
+            stepIndex: i,
+            stepId: ns.id,
+            label: ns.label,
+            agentName: ns.agentName,
+            promptPreview: truncateStr(stepPrompt, 300),
+            parallelCount: 1,
+          });
 
-        writeSse(res, 'step.complete', {
-          stepIndex: i,
-          label,
-          agentName,
-          outputText: stepResult.outputText,
-          latencyMs: stepResult.latencyMs,
-          toolCallCount: stepResult.toolCallCount,
-          citations: stepResult.citations,
-          traceSteps: stepResult.traceSteps,
-        });
+          const stepResult = await executeAgentLoop(
+            {
+              model: s.model,
+              thinkingLevel: s.thinkingLevel,
+              systemInstruction: s.systemInstruction,
+              enabledTools: s.enabledTools,
+              customTools: s.customTools,
+              knowledgeDocs: s.knowledgeDocs,
+              prompt: stepPrompt,
+            },
+            {
+              onDelta: (text) => {
+                if (!clientClosed) writeSse(res, 'step.delta', { stepIndex: i, stepId: ns.id, text });
+              },
+              onTrace: (step) => {
+                if (!clientClosed) writeSse(res, 'step.trace', { stepIndex: i, stepId: ns.id, step });
+              },
+              onCitation: (citation) => {
+                if (!clientClosed) {
+                  writeSse(res, 'step.citation', { stepIndex: i, stepId: ns.id, citation });
+                }
+              },
+            }
+          );
+
+          if (clientClosed) break;
+
+          previousOutput = stepResult.outputText;
+          for (const t of stepResult.toolsUsed) totalToolsUsed.add(t);
+          totalToolCalls += stepResult.toolCallCount;
+          totalCitations += stepResult.citations.length;
+
+          writeSse(res, 'step.complete', {
+            stepIndex: i,
+            stepId: ns.id,
+            label: ns.label,
+            agentName: ns.agentName,
+            outputText: stepResult.outputText,
+            latencyMs: stepResult.latencyMs,
+            toolCallCount: stepResult.toolCallCount,
+            citations: stepResult.citations,
+            traceSteps: stepResult.traceSteps,
+          });
+        }
+
+        if (!clientClosed) {
+          writeSse(res, 'workflow.complete', {
+            finalOutput: previousOutput,
+            totalLatencyMs: Date.now() - startedAt,
+            toolsUsed: Array.from(totalToolsUsed),
+            totalToolCalls,
+            totalCitations,
+          });
+        }
+        return;
       }
 
-      writeSse(res, 'workflow.complete', {
-        finalOutput: previousOutput,
-        totalLatencyMs: Date.now() - startedAt,
-        toolsUsed: Array.from(totalToolsUsed),
-        totalToolCalls,
-        totalCitations,
-      });
+      // DAG Wave Execution Mode (parallel branches + conditional routing + partial retry)
+      const stepById = new Map(normalizedSteps.map((ns) => [ns.id, ns]));
+      const incomingById = dagCheck.incomingByStepId;
+      const outgoingById = dagCheck.outgoingByStepId;
+
+      const prefilledOutputs = new Map<string, string>();
+      if (body?.initialOutputsByStepId && typeof body.initialOutputsByStepId === 'object') {
+        for (const [k, v] of Object.entries(body.initialOutputsByStepId as Record<string, unknown>)) {
+          if (stepById.has(k) && typeof v === 'string') {
+            prefilledOutputs.set(k, v.slice(0, 15000));
+          }
+        }
+      }
+
+      const resolvedStatus = new Map<string, 'done' | 'skipped'>();
+      const outputByStepId = new Map<string, string>();
+      const edgeStatus = new Map<string, 'matched' | 'skipped'>();
+      const completedOrder: string[] = [];
+
+      const remaining = new Set(normalizedSteps.map((ns) => ns.id));
+
+      while (remaining.size > 0) {
+        if (clientClosed) break;
+
+        // Collect all nodes whose incoming edges are all resolved
+        const readyIds: string[] = [];
+        for (const stepId of remaining) {
+          const incoming = incomingById.get(stepId) || [];
+          const allParentsResolved = incoming.every((e) => resolvedStatus.has(e.fromStepId));
+          if (allParentsResolved) readyIds.push(stepId);
+        }
+
+        if (readyIds.length === 0) break;
+
+        const toRunIds: string[] = [];
+
+        for (const stepId of readyIds) {
+          const ns = stepById.get(stepId)!;
+          const incoming = incomingById.get(stepId) || [];
+
+          // Reuse cached output on partial retry
+          if (prefilledOutputs.has(stepId)) {
+            const cachedOutput = prefilledOutputs.get(stepId)!;
+            outputByStepId.set(stepId, cachedOutput);
+            resolvedStatus.set(stepId, 'done');
+            completedOrder.push(stepId);
+            remaining.delete(stepId);
+            for (const outEdge of outgoingById.get(stepId) || []) {
+              const matched = evaluateEdgeCondition(outEdge, cachedOutput);
+              edgeStatus.set(outEdge.id, matched ? 'matched' : 'skipped');
+              writeSse(res, 'edge.status', {
+                edgeId: outEdge.id,
+                fromStepId: outEdge.fromStepId,
+                toStepId: outEdge.toStepId,
+                status: matched ? 'matched' : 'skipped',
+              });
+            }
+            continue;
+          }
+
+          if (incoming.length > 0) {
+            const matchedEdges = incoming.filter((e) => edgeStatus.get(e.id) === 'matched');
+            if (matchedEdges.length === 0) {
+              resolvedStatus.set(stepId, 'skipped');
+              remaining.delete(stepId);
+              writeSse(res, 'step.skipped', {
+                stepIndex: ns.idx,
+                stepId: ns.id,
+                label: ns.label,
+                agentName: ns.agentName,
+                reason: '前置分支条件未命中或上游已跳过',
+              });
+              for (const outEdge of outgoingById.get(stepId) || []) {
+                edgeStatus.set(outEdge.id, 'skipped');
+                writeSse(res, 'edge.status', {
+                  edgeId: outEdge.id,
+                  fromStepId: outEdge.fromStepId,
+                  toStepId: outEdge.toStepId,
+                  status: 'skipped',
+                });
+              }
+              continue;
+            }
+          }
+
+          toRunIds.push(stepId);
+        }
+
+        if (toRunIds.length === 0) continue;
+
+        let waveError: { stepIndex: number; stepId: string; message: string } | null = null;
+        const parallelCount = toRunIds.length;
+
+        await Promise.all(
+          toRunIds.map(async (stepId) => {
+            if (clientClosed) return;
+            const ns = stepById.get(stepId)!;
+            const s = ns.raw;
+            const incoming = incomingById.get(stepId) || [];
+            const matchedParents = incoming
+              .filter((e) => edgeStatus.get(e.id) === 'matched')
+              .map((e) => stepById.get(e.fromStepId)!)
+              .filter(Boolean);
+
+            let prevOutput = '';
+            if (matchedParents.length === 1) {
+              prevOutput = outputByStepId.get(matchedParents[0].id) || '';
+            } else if (matchedParents.length > 1) {
+              prevOutput = matchedParents
+                .map(
+                  (p) =>
+                    `【并行分支：${p.label}（${p.agentName}）】\n${outputByStepId.get(p.id) || ''}`
+                )
+                .join('\n\n---\n\n')
+                .slice(0, 15000);
+            }
+
+            const template =
+              typeof s.instructionTemplate === 'string' && s.instructionTemplate.trim()
+                ? s.instructionTemplate
+                : incoming.length === 0
+                  ? '{{input}}'
+                  : '原始任务：\n{{input}}\n\n请基于前置节点输出继续推进：\n{{prev}}';
+
+            const stepPrompt = template
+              .replace(/\{\{input\}\}/g, userInput)
+              .replace(/\{\{prev\}\}/g, prevOutput || '（无前置节点输出）')
+              .slice(0, 15000);
+
+            writeSse(res, 'step.start', {
+              stepIndex: ns.idx,
+              stepId: ns.id,
+              label: ns.label,
+              agentName: ns.agentName,
+              promptPreview: truncateStr(stepPrompt, 300),
+              parallelCount,
+            });
+
+            try {
+              const stepResult = await executeAgentLoop(
+                {
+                  model: s.model,
+                  thinkingLevel: s.thinkingLevel,
+                  systemInstruction: s.systemInstruction,
+                  enabledTools: s.enabledTools,
+                  customTools: s.customTools,
+                  knowledgeDocs: s.knowledgeDocs,
+                  prompt: stepPrompt,
+                },
+                {
+                  onDelta: (text) => {
+                    if (!clientClosed) {
+                      writeSse(res, 'step.delta', { stepIndex: ns.idx, stepId: ns.id, text });
+                    }
+                  },
+                  onTrace: (step) => {
+                    if (!clientClosed) {
+                      writeSse(res, 'step.trace', { stepIndex: ns.idx, stepId: ns.id, step });
+                    }
+                  },
+                  onCitation: (citation) => {
+                    if (!clientClosed) {
+                      writeSse(res, 'step.citation', {
+                        stepIndex: ns.idx,
+                        stepId: ns.id,
+                        citation,
+                      });
+                    }
+                  },
+                }
+              );
+
+              if (clientClosed) return;
+
+              outputByStepId.set(stepId, stepResult.outputText);
+              resolvedStatus.set(stepId, 'done');
+              completedOrder.push(stepId);
+              remaining.delete(stepId);
+              for (const t of stepResult.toolsUsed) totalToolsUsed.add(t);
+              totalToolCalls += stepResult.toolCallCount;
+              totalCitations += stepResult.citations.length;
+
+              writeSse(res, 'step.complete', {
+                stepIndex: ns.idx,
+                stepId: ns.id,
+                label: ns.label,
+                agentName: ns.agentName,
+                outputText: stepResult.outputText,
+                latencyMs: stepResult.latencyMs,
+                toolCallCount: stepResult.toolCallCount,
+                citations: stepResult.citations,
+                traceSteps: stepResult.traceSteps,
+              });
+
+              for (const outEdge of outgoingById.get(stepId) || []) {
+                const matched = evaluateEdgeCondition(outEdge, stepResult.outputText);
+                edgeStatus.set(outEdge.id, matched ? 'matched' : 'skipped');
+                writeSse(res, 'edge.status', {
+                  edgeId: outEdge.id,
+                  fromStepId: outEdge.fromStepId,
+                  toStepId: outEdge.toStepId,
+                  status: matched ? 'matched' : 'skipped',
+                });
+              }
+            } catch (stepErr) {
+              if (clientClosed) return;
+              const formatted = formatGeminiError(stepErr);
+              remaining.delete(stepId);
+              waveError = {
+                stepIndex: ns.idx,
+                stepId: ns.id,
+                message: formatted.message,
+              };
+              writeSse(res, 'step.error', waveError);
+            }
+          })
+        );
+
+        if (waveError && !clientClosed) {
+          writeSse(res, 'workflow.error', {
+            message: `节点「${stepById.get((waveError as { stepId: string }).stepId)?.label || ''}」执行失败：${(waveError as { message: string }).message}`,
+            stepIndex: (waveError as { stepIndex: number }).stepIndex,
+            stepId: (waveError as { stepId: string }).stepId,
+          });
+          return;
+        }
+      }
+
+      if (!clientClosed) {
+        // Combine executed terminal (sink) nodes as final output
+        const sinkIds = normalizedSteps
+          .filter((ns) => (outgoingById.get(ns.id) || []).length === 0)
+          .map((ns) => ns.id)
+          .filter((id) => resolvedStatus.get(id) === 'done');
+
+        let finalOutput = '';
+        if (sinkIds.length === 1) {
+          finalOutput = outputByStepId.get(sinkIds[0]) || '';
+        } else if (sinkIds.length > 1) {
+          finalOutput = sinkIds
+            .map((id) => {
+              const ns = stepById.get(id)!;
+              return `### ${ns.label}（${ns.agentName}）\n\n${outputByStepId.get(id) || ''}`;
+            })
+            .join('\n\n---\n\n');
+        } else if (completedOrder.length > 0) {
+          finalOutput = outputByStepId.get(completedOrder[completedOrder.length - 1]) || '';
+        }
+
+        writeSse(res, 'workflow.complete', {
+          finalOutput,
+          totalLatencyMs: Date.now() - startedAt,
+          toolsUsed: Array.from(totalToolsUsed),
+          totalToolCalls,
+          totalCitations,
+        });
+      }
     } catch (err) {
-      const formatted = formatGeminiError(err);
-      console.error('[Workflow Run Error]', err);
-      writeSse(res, 'workflow.error', { message: formatted.message });
+      if (!clientClosed) {
+        const formatted = formatGeminiError(err);
+        console.error('[Workflow Run Error]', err);
+        writeSse(res, 'workflow.error', { message: formatted.message });
+      }
     } finally {
-      res.end();
+      if (!res.writableEnded) res.end();
     }
   });
 

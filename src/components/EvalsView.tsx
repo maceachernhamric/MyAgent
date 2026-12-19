@@ -2,12 +2,14 @@ import { useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
+  FileJson,
   GitCompare,
   Pencil,
   Play,
   Plus,
   Square,
   Trash2,
+  Upload,
   X,
   XCircle,
 } from 'lucide-react';
@@ -38,6 +40,8 @@ interface EvalsViewProps {
   onCreateEvalRun: (input: Omit<EvalRun, 'id' | 'ownerId' | 'createdAt'>) => Promise<EvalRun>;
   onDeleteEvalRun: (runId: string) => Promise<void>;
   onGoToAgents: () => void;
+  onExportSuites: () => void;
+  onImportSuites: (rawJson: string) => Promise<void>;
 }
 
 function makeCaseId() {
@@ -69,6 +73,8 @@ export function EvalsView({
   onCreateEvalRun,
   onDeleteEvalRun,
   onGoToAgents,
+  onExportSuites,
+  onImportSuites,
 }: EvalsViewProps) {
   const [selectedSuiteId, setSelectedSuiteId] = useState<string | null>(null);
   const [targetAgentId, setTargetAgentId] = useState<string>('');
@@ -97,6 +103,15 @@ export function EvalsView({
   const [activeEvalRunId, setActiveEvalRunId] = useState<string | null>(null);
   const [runError, setRunError] = useState('');
   const abortRef = useRef<AbortController | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleJsonFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const text = await file.text();
+    await onImportSuites(text);
+  };
 
   const selectedSuite = useMemo(
     () => suites.find((s) => s.id === selectedSuiteId) || suites[0] || null,
@@ -494,18 +509,46 @@ export function EvalsView({
     <div className="h-[calc(100vh-4rem)] flex flex-col lg:flex-row overflow-hidden bg-slate-50 dark:bg-slate-950">
       {/* Left Eval Suites List */}
       <aside className="w-full lg:w-72 xl:w-80 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col shrink-0">
-        <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-          <span className="text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums">
-            共 {suites.length} 个评测集
-          </span>
-          <button
-            type="button"
-            onClick={openCreateSuite}
-            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>新建评测集</span>
-          </button>
+        <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+              共 {suites.length} 个评测集
+            </span>
+            <button
+              type="button"
+              onClick={openCreateSuite}
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>新建评测集</span>
+            </button>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={handleJsonFileChange}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => importInputRef.current?.click()}
+              className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap"
+            >
+              <Upload className="w-3 h-3" />
+              <span>导入 JSON</span>
+            </button>
+            <button
+              type="button"
+              disabled={suites.length === 0}
+              onClick={onExportSuites}
+              className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-45 transition-colors whitespace-nowrap"
+            >
+              <FileJson className="w-3 h-3" />
+              <span>导出 JSON</span>
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 max-h-48 lg:max-h-none">

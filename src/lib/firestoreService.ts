@@ -19,6 +19,7 @@ import {
   AgentConfig,
   AgentDraftInput,
   AgentVersion,
+  ChatAttachmentMeta,
   ChatMessage,
   CitationItem,
   ConversationSummary,
@@ -367,6 +368,7 @@ export async function addMessage(
     citations: CitationItem[];
     traceSteps: TraceStep[];
     knowledgeCitations?: KnowledgeCitation[];
+    attachments?: ChatAttachmentMeta[];
   }
 ): Promise<ChatMessage> {
   const id = makeSafeId('msg');
@@ -379,6 +381,12 @@ export async function addMessage(
     content: String(kc.content || '').slice(0, 800),
     score: Math.max(0, Math.round((Number(kc.score) || 0) * 10) / 10),
     matchedTerms: (kc.matchedTerms || []).slice(0, 8).map((t) => String(t).slice(0, 32)),
+  }));
+  const cleanAttachments: ChatAttachmentMeta[] = (input.attachments || []).slice(0, 3).map((att) => ({
+    name: String(att.name || '附件').slice(0, 120),
+    mimeType: String(att.mimeType || 'application/octet-stream').slice(0, 80),
+    kind: att.kind === 'image' || att.kind === 'pdf' ? att.kind : 'text',
+    sizeBytes: Math.min(20_000_000, Math.max(0, Math.round(Number(att.sizeBytes) || 0))),
   }));
   const data = {
     ownerId: uid,
@@ -396,6 +404,7 @@ export async function addMessage(
       detail: String(s.detail || '').slice(0, 1200),
     })),
     ...(cleanKnowledgeCitations.length > 0 ? { knowledgeCitations: cleanKnowledgeCitations } : {}),
+    ...(cleanAttachments.length > 0 ? { attachments: cleanAttachments } : {}),
     createdAt: serverTimestamp(),
   };
   try {
@@ -579,21 +588,91 @@ export async function listWorkflows(uid: string): Promise<WorkflowConfig[]> {
   }
 }
 
+function sanitizeWorkflowSteps(steps: WorkflowDraftInput['steps']) {
+  return steps.slice(0, 8).map((s, idx) => {
+    const cleanStep: {
+      id: string;
+      agentId: string;
+      label: string;
+      instructionTemplate: string;
+      x?: number;
+      y?: number;
+    } = {
+      id: clamp(s.id || `step_${idx}`, 64),
+      agentId: clamp(s.agentId, 128),
+      label: clamp(s.label || `步骤 ${idx + 1}`, 80),
+      instructionTemplate: clamp(s.instructionTemplate || '{{input}}', 4000),
+    };
+    if (typeof s.x === 'number' && Number.isFinite(s.x)) {
+      cleanStep.x = Math.max(0, Math.min(4000, Math.round(s.x)));
+    }
+    if (typeof s.y === 'number' && Number.isFinite(s.y)) {
+      cleanStep.y = Math.max(0, Math.min(4000, Math.round(s.y)));
+    }
+    return cleanStep;
+  });
+}
+
+function sanitizeWorkflowEdges(
+  steps: Array<{ id: string }>,
+  edges?: WorkflowDraftInput['edges']
+) {
+  if (!edges) return undefined;
+  const validIds = new Set(steps.map((s) => s.id));
+  const seen = new Set<string>();
+  const cleaned: Array<{
+    id: string;
+    fromStepId: string;
+    toStepId: string;
+    conditionType: 'always' | 'contains' | 'not_contains';
+    conditionValue: string;
+    label?: string;
+  }> = [];
+  for (const e of edges.slice(0, 24)) {
+    if (!e || !validIds.has(e.fromStepId) || !validIds.has(e.toStepId)) continue;
+    if (e.fromStepId === e.toStepId) continue;
+    const key = `${e.fromStepId}-->${e.toStepId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const conditionType: 'always' | 'contains' | 'not_contains' =
+      e.conditionType === 'contains' || e.conditionType === 'not_contains'
+        ? e.conditionType
+        : 'always';
+    const item: {
+      id: string;
+      fromStepId: string;
+      toStepId: string;
+      conditionType: 'always' | 'contains' | 'not_contains';
+      conditionValue: string;
+      label?: string;
+    } = {
+      id: clamp(e.id || makeSafeId('edge'), 64),
+      fromStepId: clamp(e.fromStepId, 64),
+      toStepId: clamp(e.toStepId, 64),
+      conditionType,
+      conditionValue: clamp(e.conditionValue || '', 120),
+    };
+    if (e.label && e.label.trim()) {
+      item.label = clamp(e.label, 40);
+    }
+    cleaned.push(item);
+  }
+  return cleaned;
+}
+
 export async function createWorkflow(
   uid: string,
   input: WorkflowDraftInput
 ): Promise<WorkflowConfig> {
   const id = makeSafeId('wf');
+  const cleanSteps = sanitizeWorkflowSteps(input.steps);
+  const cleanEdges = sanitizeWorkflowEdges(cleanSteps, input.edges);
   const data = {
     ownerId: uid,
     name: clamp(input.name, LIMITS.WORKFLOW_NAME) || '未命名工作流',
     description: clamp(input.description, LIMITS.WORKFLOW_DESC),
-    steps: input.steps.slice(0, 8).map((s, idx) => ({
-      id: clamp(s.id || `step_${idx}`, 64),
-      agentId: clamp(s.agentId, 128),
-      label: clamp(s.label || `步骤 ${idx + 1}`, 80),
-      instructionTemplate: clamp(s.instructionTemplate || '{{input}}', 4000),
-    })),
+    steps: cleanSteps,
+    ...(cleanEdges !== undefined ? { edges: cleanEdges } : {}),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
@@ -615,15 +694,13 @@ export async function updateWorkflow(
   workflowId: string,
   input: WorkflowDraftInput
 ): Promise<void> {
+  const cleanSteps = sanitizeWorkflowSteps(input.steps);
+  const cleanEdges = sanitizeWorkflowEdges(cleanSteps, input.edges);
   const updateData = {
     name: clamp(input.name, LIMITS.WORKFLOW_NAME) || '未命名工作流',
     description: clamp(input.description, LIMITS.WORKFLOW_DESC),
-    steps: input.steps.slice(0, 8).map((s, idx) => ({
-      id: clamp(s.id || `step_${idx}`, 64),
-      agentId: clamp(s.agentId, 128),
-      label: clamp(s.label || `步骤 ${idx + 1}`, 80),
-      instructionTemplate: clamp(s.instructionTemplate || '{{input}}', 4000),
-    })),
+    steps: cleanSteps,
+    ...(cleanEdges !== undefined ? { edges: cleanEdges } : {}),
     updatedAt: serverTimestamp(),
   };
   try {
@@ -911,9 +988,15 @@ export async function createWorkflowRun(
   const id = makeSafeId('wfrun');
   const clampedSteps = (input.steps || []).slice(0, 8).map((st, idx) => ({
     stepIndex: typeof st.stepIndex === 'number' ? st.stepIndex : idx,
+    ...(st.stepId ? { stepId: clamp(st.stepId, 64) } : {}),
     label: clamp(st.label || `步骤 ${idx + 1}`, 80),
     agentName: clamp(st.agentName || 'Agent', 80),
-    status: st.status === 'error' ? ('error' as const) : ('done' as const),
+    status:
+      st.status === 'error'
+        ? ('error' as const)
+        : st.status === 'skipped'
+          ? ('skipped' as const)
+          : ('done' as const),
     outputText: String(st.outputText || '').slice(0, 8000),
     latencyMs: Math.max(0, Math.min(600000, Math.round(st.latencyMs || 0))),
     traceSteps: (st.traceSteps || []).slice(0, 20).map((t) => ({

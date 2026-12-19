@@ -1,0 +1,1345 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  GitBranch,
+  LayoutGrid,
+  Loader2,
+  Maximize2,
+  Minus,
+  Plus,
+  RotateCcw,
+  Save,
+  SkipForward,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-react';
+import type {
+  AgentConfig,
+  WorkflowEdge,
+  WorkflowEdgeConditionType,
+  WorkflowStep,
+} from '../types/agent';
+import {
+  NODE_HEIGHT,
+  NODE_WIDTH,
+  autoLayoutWorkflow,
+  formatEdgeConditionLabel,
+  getTopologySummary,
+  makeEdgeId,
+  makeStepId,
+  validateDag,
+  wouldCreateCycle,
+} from '../lib/workflowGraph';
+import { AgentAvatar } from './AgentAvatar';
+
+export interface CanvasStepRuntime {
+  stepId: string;
+  stepIndex: number;
+  status: 'pending' | 'running' | 'done' | 'error' | 'skipped';
+  outputText: string;
+  latencyMs: number;
+  parallelCount?: number;
+}
+
+interface WorkflowCanvasProps {
+  agents: AgentConfig[];
+  steps: WorkflowStep[];
+  edges: WorkflowEdge[];
+  stepStates: CanvasStepRuntime[];
+  edgeRuntimeStatus: Record<string, 'matched' | 'skipped'>;
+  running: boolean;
+  dirty: boolean;
+  saving: boolean;
+  onChangeGraph: (steps: WorkflowStep[], edges: WorkflowEdge[]) => void;
+  onSaveGraph: () => Promise<void>;
+  onRetryStep: (stepId: string, stepIndex: number) => void;
+}
+
+interface DragNodeState {
+  stepId: string;
+  startClientX: number;
+  startClientY: number;
+  originX: number;
+  originY: number;
+  moved: boolean;
+}
+
+interface DragWireState {
+  fromStepId: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  hoverTargetId: string | null;
+}
+
+interface PanState {
+  startClientX: number;
+  startClientY: number;
+  originPanX: number;
+  originPanY: number;
+}
+
+function getBezierGeometry(x1: number, y1: number, x2: number, y2: number) {
+  const dx = x2 - x1;
+  const dist = Math.max(64, Math.min(200, Math.abs(dx) * 0.52));
+  const cx1 = dx >= -10 ? x1 + dist : x1 + 96;
+  const cx2 = dx >= -10 ? x2 - dist : x2 - 96;
+  const path = `M ${x1} ${y1} C ${cx1} ${y1}, ${cx2} ${y2}, ${x2} ${y2}`;
+
+  // Point at t = 0.5 for midpoint condition pill
+  const t = 0.5;
+  const inv = 1 - t;
+  const midX =
+    inv * inv * inv * x1 +
+    3 * inv * inv * t * cx1 +
+    3 * inv * t * t * cx2 +
+    t * t * t * x2;
+  const midY =
+    inv * inv * inv * y1 +
+    3 * inv * inv * t * y1 +
+    3 * inv * t * t * y2 +
+    t * t * t * y2;
+
+  return { path, midX, midY };
+}
+
+function clampCoord(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.round(val)));
+}
+
+function shortModelName(model?: string): string {
+  if (model === 'gemini-3.5-flash-lite') return 'Flash Lite';
+  return 'Gemini Helium';
+}
+
+export function WorkflowCanvas({
+  agents,
+  steps,
+  edges,
+  stepStates,
+  edgeRuntimeStatus,
+  running,
+  dirty,
+  saving,
+  onChangeGraph,
+  onSaveGraph,
+  onRetryStep,
+}: WorkflowCanvasProps) {
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const [zoom, setZoom] = useState(0.95);
+  const [pan, setPan] = useState({ x: 16, y: 16 });
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [canvasNotice, setCanvasNotice] = useState<string>('');
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+
+  const [dragNode, setDragNode] = useState<DragNodeState | null>(null);
+  const [dragWire, setDragWire] = useState<DragWireState | null>(null);
+  const [panState, setPanState] = useState<PanState | null>(null);
+
+  const stepsRef = useRef(steps);
+  const edgesRef = useRef(edges);
+  stepsRef.current = steps;
+  edgesRef.current = edges;
+
+  // Clear selection if node/edge removed externally
+  useEffect(() => {
+    if (selectedNodeId && !steps.some((s) => s.id === selectedNodeId)) {
+      setSelectedNodeId(null);
+    }
+  }, [steps, selectedNodeId]);
+
+  useEffect(() => {
+    if (selectedEdgeId && !edges.some((e) => e.id === selectedEdgeId)) {
+      setSelectedEdgeId(null);
+    }
+  }, [edges, selectedEdgeId]);
+
+  // Auto-dismiss transient canvas error notices
+  useEffect(() => {
+    if (!canvasNotice) return;
+    const t = window.setTimeout(() => setCanvasNotice(''), 3800);
+    return () => window.clearTimeout(t);
+  }, [canvasNotice]);
+
+  const agentMap = useMemo(() => {
+    const map = new Map<string, AgentConfig>();
+    for (const a of agents) map.set(a.id, a);
+    return map;
+  }, [agents]);
+
+  const runtimeByStepId = useMemo(() => {
+    const map = new Map<string, CanvasStepRuntime>();
+    for (const st of stepStates) map.set(st.stepId, st);
+    return map;
+  }, [stepStates]);
+
+  const dagInfo = useMemo(() => validateDag(steps, edges), [steps, edges]);
+  const topology = useMemo(() => getTopologySummary(steps, edges), [steps, edges]);
+
+  const layerSizeByStepId = useMemo(() => {
+    const map = new Map<string, number>();
+    if (dagInfo.valid) {
+      for (const layer of dagInfo.layers) {
+        for (const id of layer) map.set(id, layer.length);
+      }
+    }
+    return map;
+  }, [dagInfo]);
+
+  const stepById = useMemo(() => {
+    const map = new Map<string, WorkflowStep>();
+    for (const s of steps) map.set(s.id, s);
+    return map;
+  }, [steps]);
+
+  const stepIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    steps.forEach((s, idx) => map.set(s.id, idx));
+    return map;
+  }, [steps]);
+
+  // World dimensions for SVG layer
+  const worldSize = useMemo(() => {
+    let maxX = 1100;
+    let maxY = 560;
+    for (const s of steps) {
+      const sx = (s.x ?? 48) + NODE_WIDTH + 180;
+      const sy = (s.y ?? 48) + NODE_HEIGHT + 180;
+      if (sx > maxX) maxX = sx;
+      if (sy > maxY) maxY = sy;
+    }
+    return { width: maxX, height: maxY };
+  }, [steps]);
+
+  const screenToWorld = (clientX: number, clientY: number) => {
+    const rect = viewportRef.current?.getBoundingClientRect();
+    if (!rect) return { x: 0, y: 0 };
+    return {
+      x: (clientX - rect.left - pan.x) / zoom,
+      y: (clientY - rect.top - pan.y) / zoom,
+    };
+  };
+
+  // Global mouse handlers for smooth dragging/panning/wiring
+  useEffect(() => {
+    if (!dragNode && !dragWire && !panState) return;
+
+    const handleMove = (e: MouseEvent) => {
+      if (panState) {
+        setPan({
+          x: panState.originPanX + (e.clientX - panState.startClientX),
+          y: panState.originPanY + (e.clientY - panState.startClientY),
+        });
+        return;
+      }
+
+      if (dragNode) {
+        const dx = (e.clientX - dragNode.startClientX) / zoom;
+        const dy = (e.clientY - dragNode.startClientY) / zoom;
+        const nextX = clampCoord(dragNode.originX + dx, 16, 3600);
+        const nextY = clampCoord(dragNode.originY + dy, 16, 3600);
+        const moved = dragNode.moved || Math.abs(dx) > 2 || Math.abs(dy) > 2;
+        if (moved && !dragNode.moved) {
+          setDragNode((prev) => (prev ? { ...prev, moved: true } : null));
+        }
+        onChangeGraph(
+          stepsRef.current.map((s) =>
+            s.id === dragNode.stepId ? { ...s, x: nextX, y: nextY } : s
+          ),
+          edgesRef.current
+        );
+        return;
+      }
+
+      if (dragWire) {
+        const pt = screenToWorld(e.clientX, e.clientY);
+        const el = document.elementFromPoint(e.clientX, e.clientY);
+        const portEl = el?.closest('[data-input-port]') as HTMLElement | null;
+        const targetId = portEl?.dataset.inputPort || null;
+        setDragWire((prev) =>
+          prev
+            ? {
+                ...prev,
+                x2: pt.x,
+                y2: pt.y,
+                hoverTargetId: targetId && targetId !== prev.fromStepId ? targetId : null,
+              }
+            : null
+        );
+      }
+    };
+
+    const handleUp = (e: MouseEvent) => {
+      if (dragWire) {
+        const el = document.elementFromPoint(e.clientX, e.clientY);
+        const portEl = el?.closest('[data-input-port]') as HTMLElement | null;
+        const nodeEl = el?.closest('[data-node-id]') as HTMLElement | null;
+        const targetId = portEl?.dataset.inputPort || nodeEl?.dataset.nodeId || null;
+
+        if (targetId && targetId !== dragWire.fromStepId) {
+          const currentSteps = stepsRef.current;
+          const currentEdges = edgesRef.current;
+          const exists = currentEdges.some(
+            (ed) => ed.fromStepId === dragWire.fromStepId && ed.toStepId === targetId
+          );
+          if (exists) {
+            setCanvasNotice('这两个节点之间已经存在连线。');
+          } else if (wouldCreateCycle(currentSteps, currentEdges, dragWire.fromStepId, targetId)) {
+            setCanvasNotice('无法创建该连线：会导致循环依赖（闭环）。');
+          } else {
+            const newEdge: WorkflowEdge = {
+              id: makeEdgeId(),
+              fromStepId: dragWire.fromStepId,
+              toStepId: targetId,
+              conditionType: 'always',
+              conditionValue: '',
+            };
+            onChangeGraph(currentSteps, [...currentEdges, newEdge]);
+            setSelectedNodeId(null);
+            setSelectedEdgeId(newEdge.id);
+            setInspectorOpen(true);
+          }
+        }
+        setDragWire(null);
+      }
+
+      setDragNode(null);
+      setPanState(null);
+    };
+
+    window.addEventListener('mousemove', handleMove);
+    window.addEventListener('mouseup', handleUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMove);
+      window.removeEventListener('mouseup', handleUp);
+    };
+  });
+
+  const handleAddNode = () => {
+    if (steps.length >= 8) {
+      setCanvasNotice('每条工作流最多支持 8 个节点。');
+      return;
+    }
+    const maxRight = steps.reduce((m, s) => Math.max(m, s.x ?? 48), 48);
+    const avgY =
+      steps.length > 0
+        ? Math.round(steps.reduce((sum, s) => sum + (s.y ?? 48), 0) / steps.length)
+        : 120;
+    const newStep: WorkflowStep = {
+      id: makeStepId(),
+      agentId: agents[0]?.id || '',
+      label: `节点 ${steps.length + 1}`,
+      instructionTemplate:
+        '原始任务：\n{{input}}\n\n前置节点输出：\n{{prev}}\n\n请基于以上信息完成本阶段工作。',
+      x: clampCoord(steps.length === 0 ? 48 : maxRight + NODE_WIDTH + 96, 16, 3400),
+      y: clampCoord(avgY, 16, 3400),
+    };
+    const nextSteps = [...steps, newStep];
+    onChangeGraph(nextSteps, edges);
+    setSelectedEdgeId(null);
+    setSelectedNodeId(newStep.id);
+    setInspectorOpen(true);
+  };
+
+  const handleAutoLayout = () => {
+    const laidOut = autoLayoutWorkflow(steps, edges);
+    onChangeGraph(laidOut, edges);
+    setPan({ x: 16, y: 16 });
+    setZoom(laidOut.length >= 4 ? 0.85 : 0.95);
+  };
+
+  const handleApplyParallelTemplate = () => {
+    if (agents.length === 0) return;
+    const a0 = agents[0]?.id || '';
+    const a1 = agents[1]?.id || a0;
+    const a2 = agents[2]?.id || a1;
+    const a3 = agents[3]?.id || a0;
+
+    const sStart = makeStepId();
+    const sBranchA = makeStepId();
+    const sBranchB = makeStepId();
+    const sMerge = makeStepId();
+
+    const templateSteps: WorkflowStep[] = [
+      {
+        id: sStart,
+        agentId: a0,
+        label: '任务拆解与规划',
+        instructionTemplate:
+          '请围绕以下目标拆解核心维度、关键假设与信息缺口：\n\n{{input}}',
+      },
+      {
+        id: sBranchA,
+        agentId: a1,
+        label: '并行分析 A（机会与方案）',
+        instructionTemplate:
+          '原始任务：\n{{input}}\n\n前置拆解：\n{{prev}}\n\n请聚焦可行方案、核心优势与落地路径，给出结构化建议。',
+      },
+      {
+        id: sBranchB,
+        agentId: a2,
+        label: '并行分析 B（风险与边界）',
+        instructionTemplate:
+          '原始任务：\n{{input}}\n\n前置拆解：\n{{prev}}\n\n请聚焦潜在风险、约束条件、成本与反例，提出缓解措施。',
+      },
+      {
+        id: sMerge,
+        agentId: a3,
+        label: '汇总成稿与决策建议',
+        instructionTemplate:
+          '原始任务：\n{{input}}\n\n以下为两个并行分支的分析结果：\n{{prev}}\n\n请整合优势与风险，输出可执行的最终结论与行动清单。',
+      },
+    ];
+
+    const templateEdges: WorkflowEdge[] = [
+      {
+        id: makeEdgeId(),
+        fromStepId: sStart,
+        toStepId: sBranchA,
+        conditionType: 'always',
+        conditionValue: '',
+      },
+      {
+        id: makeEdgeId(),
+        fromStepId: sStart,
+        toStepId: sBranchB,
+        conditionType: 'always',
+        conditionValue: '',
+      },
+      {
+        id: makeEdgeId(),
+        fromStepId: sBranchA,
+        toStepId: sMerge,
+        conditionType: 'always',
+        conditionValue: '',
+      },
+      {
+        id: makeEdgeId(),
+        fromStepId: sBranchB,
+        toStepId: sMerge,
+        conditionType: 'always',
+        conditionValue: '',
+      },
+    ];
+
+    const laidOut = autoLayoutWorkflow(templateSteps, templateEdges);
+    onChangeGraph(laidOut, templateEdges);
+    setSelectedNodeId(sStart);
+    setSelectedEdgeId(null);
+    setInspectorOpen(true);
+    setPan({ x: 16, y: 16 });
+    setZoom(0.84);
+    setCanvasNotice('已生成 4 节点并行菱形模板，点击「保存拓扑」即可生效。');
+  };
+
+  const handleUpdateNode = (stepId: string, patch: Partial<WorkflowStep>) => {
+    onChangeGraph(
+      steps.map((s) => (s.id === stepId ? { ...s, ...patch } : s)),
+      edges
+    );
+  };
+
+  const handleDeleteNode = (stepId: string) => {
+    if (steps.length <= 1) return;
+    onChangeGraph(
+      steps.filter((s) => s.id !== stepId),
+      edges.filter((e) => e.fromStepId !== stepId && e.toStepId !== stepId)
+    );
+    setSelectedNodeId(null);
+  };
+
+  const handleUpdateEdge = (edgeId: string, patch: Partial<WorkflowEdge>) => {
+    onChangeGraph(
+      steps,
+      edges.map((e) => (e.id === edgeId ? { ...e, ...patch } : e))
+    );
+  };
+
+  const handleDeleteEdge = (edgeId: string) => {
+    onChangeGraph(
+      steps,
+      edges.filter((e) => e.id !== edgeId)
+    );
+    setSelectedEdgeId(null);
+  };
+
+  const selectedNode = selectedNodeId ? stepById.get(selectedNodeId) || null : null;
+  const selectedEdge = selectedEdgeId
+    ? edges.find((e) => e.id === selectedEdgeId) || null
+    : null;
+
+  const selectedNodeIncoming = selectedNode
+    ? edges.filter((e) => e.toStepId === selectedNode.id)
+    : [];
+  const selectedNodeOutgoing = selectedNode
+    ? edges.filter((e) => e.fromStepId === selectedNode.id)
+    : [];
+
+  return (
+    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col">
+      {/* Toolbar */}
+      <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={running || steps.length >= 8}
+            onClick={handleAddNode}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-45 whitespace-nowrap"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>添加节点</span>
+          </button>
+          <button
+            type="button"
+            disabled={running}
+            onClick={handleAutoLayout}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-45 whitespace-nowrap"
+          >
+            <LayoutGrid className="w-3.5 h-3.5" />
+            <span>自动排版</span>
+          </button>
+          <button
+            type="button"
+            disabled={running}
+            onClick={handleApplyParallelTemplate}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-900 rounded-md hover:bg-blue-100 dark:hover:bg-blue-900/60 disabled:opacity-45 whitespace-nowrap"
+          >
+            <GitBranch className="w-3.5 h-3.5" />
+            <span>并行分支模板</span>
+          </button>
+
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded-md whitespace-nowrap ${
+              topology.hasCycle
+                ? 'bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900'
+                : topology.maxParallel > 1
+                  ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+            }`}
+          >
+            {topology.hasCycle ? (
+              <AlertTriangle className="w-3 h-3" />
+            ) : (
+              <GitBranch className="w-3 h-3" />
+            )}
+            <span>{topology.modeLabel}</span>
+            {!topology.hasCycle && (
+              <span className="font-mono opacity-75 tabular-nums">
+                · {steps.length}点/{edges.length}线
+              </span>
+            )}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="inline-flex items-center border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.max(0.55, Number((z - 0.1).toFixed(2))))}
+              aria-label="缩小画布"
+              className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700"
+            >
+              <Minus className="w-3 h-3" />
+            </button>
+            <span className="px-2 text-[11px] font-mono text-slate-600 dark:text-slate-300 tabular-nums">
+              {Math.round(zoom * 100)}%
+            </span>
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.min(1.4, Number((z + 0.1).toFixed(2))))}
+              aria-label="放大画布"
+              className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700"
+            >
+              <Plus className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPan({ x: 16, y: 16 });
+                setZoom(steps.length >= 4 ? 0.85 : 0.95);
+              }}
+              aria-label="重置视图"
+              title="重置视图"
+              className="p-1.5 border-l border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700"
+            >
+              <Maximize2 className="w-3 h-3" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            disabled={!dirty || saving || topology.hasCycle || running}
+            onClick={() => void onSaveGraph()}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              dirty && !topology.hasCycle
+                ? 'bg-blue-700 text-white hover:bg-blue-800'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700'
+            } disabled:opacity-55`}
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>{saving ? '保存中...' : dirty ? '保存拓扑' : '已保存'}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Main Split: Canvas + Right Inspector */}
+      <div className="flex flex-col xl:flex-row min-h-[520px] xl:h-[580px]">
+        {/* Interactive Dot-Grid Viewport */}
+        <div
+          ref={viewportRef}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget || (e.target as HTMLElement).dataset.canvasBg === 'true') {
+              setSelectedNodeId(null);
+              setSelectedEdgeId(null);
+              setPanState({
+                startClientX: e.clientX,
+                startClientY: e.clientY,
+                originPanX: pan.x,
+                originPanY: pan.y,
+              });
+            }
+          }}
+          className={`relative flex-1 overflow-hidden select-none min-h-[420px] bg-slate-50 dark:bg-slate-950 bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] dark:bg-[radial-gradient(#334155_1px,transparent_1px)] [background-size:20px_20px] ${
+            panState ? 'cursor-grabbing' : 'cursor-grab'
+          }`}
+        >
+          {/* Floating Notice Banner */}
+          {(canvasNotice || topology.hasCycle) && (
+            <div className="absolute top-3 left-3 right-3 z-30 flex items-center justify-between gap-2 px-3.5 py-2 text-xs rounded-lg border shadow-sm bg-white/95 dark:bg-slate-900/95 border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  {topology.hasCycle ? dagInfo.cycleError : canvasNotice}
+                </span>
+              </div>
+              {canvasNotice && (
+                <button
+                  type="button"
+                  onClick={() => setCanvasNotice('')}
+                  className="p-0.5 text-amber-700/70 hover:text-amber-900 dark:hover:text-amber-100"
+                  aria-label="关闭提示"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Inspector reopen button when collapsed */}
+          {!inspectorOpen && (
+            <button
+              type="button"
+              onClick={() => setInspectorOpen(true)}
+              className="absolute top-3 right-3 z-20 px-2.5 py-1.5 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-md shadow-xs hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              展开属性面板
+            </button>
+          )}
+
+          {/* Transform Layer */}
+          <div
+            data-canvas-bg="true"
+            className="absolute inset-0 origin-top-left"
+            style={{
+              transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+              width: `${worldSize.width}px`,
+              height: `${worldSize.height}px`,
+            }}
+          >
+            {/* SVG Edges */}
+            <svg
+              width={worldSize.width}
+              height={worldSize.height}
+              className="absolute inset-0 overflow-visible pointer-events-none"
+            >
+              <defs>
+                <marker
+                  id="arrow-default"
+                  markerWidth="10"
+                  markerHeight="10"
+                  refX="8"
+                  refY="5"
+                  orient="auto"
+                >
+                  <path d="M 0 1 L 9 5 L 0 9 z" className="fill-slate-400 dark:fill-slate-500" />
+                </marker>
+                <marker
+                  id="arrow-selected"
+                  markerWidth="10"
+                  markerHeight="10"
+                  refX="8"
+                  refY="5"
+                  orient="auto"
+                >
+                  <path d="M 0 1 L 9 5 L 0 9 z" className="fill-blue-600 dark:fill-blue-400" />
+                </marker>
+                <marker
+                  id="arrow-matched"
+                  markerWidth="10"
+                  markerHeight="10"
+                  refX="8"
+                  refY="5"
+                  orient="auto"
+                >
+                  <path d="M 0 1 L 9 5 L 0 9 z" className="fill-emerald-600 dark:fill-emerald-400" />
+                </marker>
+                <marker
+                  id="arrow-conditional"
+                  markerWidth="10"
+                  markerHeight="10"
+                  refX="8"
+                  refY="5"
+                  orient="auto"
+                >
+                  <path d="M 0 1 L 9 5 L 0 9 z" className="fill-amber-500 dark:fill-amber-400" />
+                </marker>
+                <marker
+                  id="arrow-skipped"
+                  markerWidth="10"
+                  markerHeight="10"
+                  refX="8"
+                  refY="5"
+                  orient="auto"
+                >
+                  <path d="M 0 1 L 9 5 L 0 9 z" className="fill-slate-300 dark:fill-slate-700" />
+                </marker>
+              </defs>
+
+              {edges.map((edge) => {
+                const from = stepById.get(edge.fromStepId);
+                const to = stepById.get(edge.toStepId);
+                if (!from || !to) return null;
+
+                const x1 = (from.x ?? 48) + NODE_WIDTH;
+                const y1 = (from.y ?? 48) + NODE_HEIGHT / 2;
+                const x2 = to.x ?? 48;
+                const y2 = (to.y ?? 48) + NODE_HEIGHT / 2;
+                const { path } = getBezierGeometry(x1, y1, x2, y2);
+
+                const isSelected = selectedEdgeId === edge.id;
+                const runStatus = edgeRuntimeStatus[edge.id];
+                const isConditional = edge.conditionType !== 'always';
+                const fromRuntime = runtimeByStepId.get(edge.fromStepId);
+
+                let strokeClass = 'stroke-slate-400 dark:stroke-slate-500';
+                let markerUrl = 'url(#arrow-default)';
+                let strokeDash: string | undefined;
+                let strokeWidth = 2;
+
+                if (isSelected) {
+                  strokeClass = 'stroke-blue-600 dark:stroke-blue-400';
+                  markerUrl = 'url(#arrow-selected)';
+                  strokeWidth = 2.75;
+                } else if (runStatus === 'matched') {
+                  strokeClass = 'stroke-emerald-600 dark:stroke-emerald-400';
+                  markerUrl = 'url(#arrow-matched)';
+                  strokeWidth = 2.5;
+                } else if (runStatus === 'skipped') {
+                  strokeClass = 'stroke-slate-300 dark:stroke-slate-700';
+                  markerUrl = 'url(#arrow-skipped)';
+                  strokeDash = '6 5';
+                } else if (isConditional) {
+                  strokeClass = 'stroke-amber-500 dark:stroke-amber-400';
+                  markerUrl = 'url(#arrow-conditional)';
+                  strokeDash = '7 4';
+                }
+
+                return (
+                  <g key={edge.id}>
+                    {/* Wide invisible click hitbox */}
+                    <path
+                      d={path}
+                      fill="none"
+                      stroke="transparent"
+                      strokeWidth={16}
+                      className="pointer-events-auto cursor-pointer"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedNodeId(null);
+                        setSelectedEdgeId(edge.id);
+                        setInspectorOpen(true);
+                      }}
+                    />
+                    <path
+                      d={path}
+                      fill="none"
+                      strokeWidth={strokeWidth}
+                      strokeDasharray={strokeDash}
+                      markerEnd={markerUrl}
+                      className={`transition-colors ${strokeClass} ${
+                        fromRuntime?.status === 'running' ? 'animate-pulse' : ''
+                      }`}
+                    />
+                  </g>
+                );
+              })}
+
+              {/* Active drag-to-connect preview wire */}
+              {dragWire && (
+                <path
+                  d={getBezierGeometry(dragWire.x1, dragWire.y1, dragWire.x2, dragWire.y2).path}
+                  fill="none"
+                  strokeWidth={2.5}
+                  strokeDasharray="6 4"
+                  markerEnd="url(#arrow-selected)"
+                  className="stroke-blue-600 dark:stroke-blue-400"
+                />
+              )}
+            </svg>
+
+            {/* Clickable Midpoint Condition Badges */}
+            {edges.map((edge) => {
+              const from = stepById.get(edge.fromStepId);
+              const to = stepById.get(edge.toStepId);
+              if (!from || !to) return null;
+
+              const x1 = (from.x ?? 48) + NODE_WIDTH;
+              const y1 = (from.y ?? 48) + NODE_HEIGHT / 2;
+              const x2 = to.x ?? 48;
+              const y2 = (to.y ?? 48) + NODE_HEIGHT / 2;
+              const { midX, midY } = getBezierGeometry(x1, y1, x2, y2);
+
+              const label = formatEdgeConditionLabel(edge);
+              const isSelected = selectedEdgeId === edge.id;
+              const runStatus = edgeRuntimeStatus[edge.id];
+
+              return (
+                <button
+                  key={`badge-${edge.id}`}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedNodeId(null);
+                    setSelectedEdgeId(edge.id);
+                    setInspectorOpen(true);
+                  }}
+                  style={{
+                    left: `${midX}px`,
+                    top: `${midY}px`,
+                  }}
+                  title="点击配置分支条件或删除连线"
+                  className={`absolute -translate-x-1/2 -translate-y-1/2 z-10 px-2 py-0.5 text-[10px] font-medium rounded-full border transition-all whitespace-nowrap cursor-pointer ${
+                    isSelected
+                      ? 'bg-blue-700 text-white border-blue-700 shadow-xs'
+                      : runStatus === 'matched'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/90 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
+                        : runStatus === 'skipped'
+                          ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500 border-slate-200 dark:border-slate-700 line-through'
+                          : label
+                            ? 'bg-amber-50 dark:bg-amber-950/90 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700 hover:border-amber-500'
+                            : 'bg-white/90 dark:bg-slate-900/90 text-slate-400 dark:text-slate-500 border-slate-200 dark:border-slate-700 hover:text-blue-700 dark:hover:text-blue-400 hover:border-blue-300'
+                  }`}
+                >
+                  {label || '+ 条件'}
+                </button>
+              );
+            })}
+
+            {/* Node Cards */}
+            {steps.map((step) => {
+              const idx = stepIndexById.get(step.id) ?? 0;
+              const ag = agentMap.get(step.agentId) || agents[0];
+              const rt = runtimeByStepId.get(step.id);
+              const isSelected = selectedNodeId === step.id;
+              const isWireTarget = dragWire?.hoverTargetId === step.id;
+              const parallelCount = Math.max(
+                layerSizeByStepId.get(step.id) || 1,
+                rt?.parallelCount || 1
+              );
+
+              const x = step.x ?? 48;
+              const y = step.y ?? 48;
+
+              let borderClass = 'border-slate-200 dark:border-slate-700';
+              if (isSelected) borderClass = 'border-blue-600 dark:border-blue-500 ring-2 ring-blue-600/20';
+              else if (isWireTarget) borderClass = 'border-blue-500 ring-2 ring-blue-500/25';
+              else if (rt?.status === 'running')
+                borderClass = 'border-blue-500 dark:border-blue-400 ring-2 ring-blue-500/20';
+              else if (rt?.status === 'done')
+                borderClass = 'border-emerald-300 dark:border-emerald-700';
+              else if (rt?.status === 'error')
+                borderClass = 'border-red-300 dark:border-red-800';
+              else if (rt?.status === 'skipped')
+                borderClass = 'border-slate-200 dark:border-slate-800 border-dashed opacity-70';
+
+              return (
+                <div
+                  key={step.id}
+                  data-node-id={step.id}
+                  onMouseDown={(e) => {
+                    const target = e.target as HTMLElement;
+                    if (target.closest('button') || target.dataset.port) return;
+                    e.stopPropagation();
+                    setSelectedEdgeId(null);
+                    setSelectedNodeId(step.id);
+                    setInspectorOpen(true);
+                    if (!running) {
+                      setDragNode({
+                        stepId: step.id,
+                        startClientX: e.clientX,
+                        startClientY: e.clientY,
+                        originX: x,
+                        originY: y,
+                        moved: false,
+                      });
+                    }
+                  }}
+                  style={{
+                    transform: `translate(${x}px, ${y}px)`,
+                    width: `${NODE_WIDTH}px`,
+                    minHeight: `${NODE_HEIGHT}px`,
+                  }}
+                  className={`absolute top-0 left-0 rounded-xl bg-white dark:bg-slate-900 border ${borderClass} shadow-xs transition-shadow flex flex-col justify-between cursor-move z-10`}
+                >
+                  {/* Left Input Port */}
+                  <div
+                    data-port="in"
+                    data-input-port={step.id}
+                    title="输入端口（拖入连线到此）"
+                    className={`absolute -left-2.5 top-1/2 -translate-y-1/2 w-5 h-5 rounded-full flex items-center justify-center z-20 transition-transform ${
+                      isWireTarget ? 'scale-125' : ''
+                    }`}
+                  >
+                    <span
+                      className={`w-3 h-3 rounded-full border-2 transition-colors ${
+                        isWireTarget
+                          ? 'bg-blue-600 border-white dark:border-slate-900'
+                          : 'bg-white dark:bg-slate-800 border-slate-400 dark:border-slate-500'
+                      }`}
+                    />
+                  </div>
+
+                  {/* Right Output Port */}
+                  <div
+                    data-port="out"
+                    title="输出端口（按住拖向另一节点左侧连线）"
+                    onMouseDown={(e) => {
+                      e.stopPropagation();
+                      if (running) return;
+                      const startX = x + NODE_WIDTH;
+                      const startY = y + NODE_HEIGHT / 2;
+                      setDragWire({
+                        fromStepId: step.id,
+                        x1: startX,
+                        y1: startY,
+                        x2: startX + 12,
+                        y2: startY,
+                        hoverTargetId: null,
+                      });
+                    }}
+                    className="absolute -right-2.5 top-1/2 -translate-y-1/2 w-5 h-5 rounded-full flex items-center justify-center z-20 cursor-crosshair group"
+                  >
+                    <span className="w-3 h-3 rounded-full bg-blue-600 dark:bg-blue-500 border-2 border-white dark:border-slate-900 group-hover:scale-125 transition-transform" />
+                  </div>
+
+                  {/* Header */}
+                  <div className="px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-1.5 border-b border-slate-100 dark:border-slate-800">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-[10px] font-mono font-semibold text-blue-700 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/70 px-1.5 py-0.5 rounded tabular-nums shrink-0">
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
+                      <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {step.label || `节点 ${idx + 1}`}
+                      </span>
+                    </div>
+                    {parallelCount > 1 && (
+                      <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 shrink-0 tabular-nums">
+                        并行×{parallelCount}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Agent Body */}
+                  <div className="px-3 py-2 flex items-center gap-2.5 min-w-0">
+                    <AgentAvatar
+                      name={ag?.name || 'Agent'}
+                      avatarKey={ag?.avatarKey || ''}
+                      size="sm"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
+                        {ag?.name || '未选择 Agent'}
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                        {shortModelName(ag?.model)}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Runtime Footer */}
+                  <div className="px-3 py-1.5 border-t border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 rounded-b-xl flex items-center justify-between gap-2 text-[11px]">
+                    {!rt || rt.status === 'pending' ? (
+                      <span className="text-slate-400 dark:text-slate-500">等待执行</span>
+                    ) : rt.status === 'running' ? (
+                      <span className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 font-medium">
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        <span>执行中...</span>
+                      </span>
+                    ) : rt.status === 'done' ? (
+                      <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium tabular-nums">
+                        <CheckCircle2 className="w-3 h-3" />
+                        <span>{rt.latencyMs} ms</span>
+                      </span>
+                    ) : rt.status === 'skipped' ? (
+                      <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                        <SkipForward className="w-3 h-3" />
+                        <span>分支已跳过</span>
+                      </span>
+                    ) : (
+                      <>
+                        <span className="inline-flex items-center gap-1 text-red-700 dark:text-red-400 font-medium">
+                          <XCircle className="w-3 h-3" />
+                          <span>失败/中断</span>
+                        </span>
+                        {!running && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onRetryStep(step.id, idx);
+                            }}
+                            className="inline-flex items-center gap-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
+                          >
+                            <RotateCcw className="w-2.5 h-2.5" />
+                            <span>重试</span>
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Right-side Property Inspector */}
+        {inspectorOpen && (
+          <aside className="w-full xl:w-80 border-t xl:border-t-0 xl:border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col shrink-0 max-h-[420px] xl:max-h-none">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                {selectedNode
+                  ? '节点属性配置'
+                  : selectedEdge
+                    ? '连线与分支条件'
+                    : '画布操作说明'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setInspectorOpen(false)}
+                aria-label="收起属性面板"
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
+              {selectedNode ? (
+                <>
+                  <div>
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      节点名称
+                    </label>
+                    <input
+                      type="text"
+                      value={selectedNode.label}
+                      disabled={running}
+                      onChange={(e) =>
+                        handleUpdateNode(selectedNode.id, { label: e.target.value })
+                      }
+                      className="w-full px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      执行 Agent
+                    </label>
+                    <select
+                      value={selectedNode.agentId}
+                      disabled={running}
+                      onChange={(e) =>
+                        handleUpdateNode(selectedNode.id, { agentId: e.target.value })
+                      }
+                      className="w-full px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                    >
+                      {agents.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="font-medium text-slate-700 dark:text-slate-300">
+                        指令模板
+                      </label>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={running}
+                          onClick={() =>
+                            handleUpdateNode(selectedNode.id, {
+                              instructionTemplate: `${selectedNode.instructionTemplate}{{input}}`,
+                            })
+                          }
+                          className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-blue-950 hover:text-blue-700 dark:hover:text-blue-400"
+                        >
+                          +{'{{input}}'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={running}
+                          onClick={() =>
+                            handleUpdateNode(selectedNode.id, {
+                              instructionTemplate: `${selectedNode.instructionTemplate}{{prev}}`,
+                            })
+                          }
+                          className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-blue-950 hover:text-blue-700 dark:hover:text-blue-400"
+                        >
+                          +{'{{prev}}'}
+                        </button>
+                      </div>
+                    </div>
+                    <textarea
+                      rows={5}
+                      value={selectedNode.instructionTemplate}
+                      disabled={running}
+                      onChange={(e) =>
+                        handleUpdateNode(selectedNode.id, {
+                          instructionTemplate: e.target.value,
+                        })
+                      }
+                      className="w-full px-2.5 py-2 font-mono text-[11px] leading-relaxed border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-y"
+                    />
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      多路并行汇聚时，{'{{prev}}'} 会自动合并所有命中上游分支的输出内容。
+                    </p>
+                  </div>
+
+                  {/* Relations */}
+                  <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                    <div className="font-medium text-slate-700 dark:text-slate-300">
+                      上下游连线（入 {selectedNodeIncoming.length} / 出 {selectedNodeOutgoing.length}）
+                    </div>
+                    {selectedNodeIncoming.length === 0 && selectedNodeOutgoing.length === 0 ? (
+                      <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                        独立节点（将作为起始节点并发运行）。拖出右侧圆点可连接下游。
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {selectedNodeIncoming.map((ed) => (
+                          <button
+                            key={ed.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedNodeId(null);
+                              setSelectedEdgeId(ed.id);
+                            }}
+                            className="w-full text-left px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between gap-2"
+                          >
+                            <span className="truncate text-slate-600 dark:text-slate-300">
+                              ← {stepById.get(ed.fromStepId)?.label || '节点'}
+                            </span>
+                            <span className="text-[10px] text-slate-400 shrink-0">
+                              {formatEdgeConditionLabel(ed) || '始终'}
+                            </span>
+                          </button>
+                        ))}
+                        {selectedNodeOutgoing.map((ed) => (
+                          <button
+                            key={ed.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedNodeId(null);
+                              setSelectedEdgeId(ed.id);
+                            }}
+                            className="w-full text-left px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between gap-2"
+                          >
+                            <span className="truncate text-slate-600 dark:text-slate-300">
+                              → {stepById.get(ed.toStepId)?.label || '节点'}
+                            </span>
+                            <span className="text-[10px] text-slate-400 shrink-0">
+                              {formatEdgeConditionLabel(ed) || '始终'}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Runtime output preview */}
+                  {runtimeByStepId.get(selectedNode.id)?.outputText && (
+                    <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
+                      <div className="font-medium text-slate-700 dark:text-slate-300">
+                        最近执行输出预览
+                      </div>
+                      <div className="max-h-48 overflow-y-auto p-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 agent-markdown text-xs break-words">
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                          {runtimeByStepId.get(selectedNode.id)!.outputText}
+                        </ReactMarkdown>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      disabled={running || steps.length <= 1}
+                      onClick={() => handleDeleteNode(selectedNode.id)}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-md hover:bg-red-100 dark:hover:bg-red-900/60 disabled:opacity-40"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>删除该节点及关联连线</span>
+                    </button>
+                  </div>
+                </>
+              ) : selectedEdge ? (
+                <>
+                  <div className="p-2.5 rounded-md bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">当前流转路径</div>
+                    <div className="font-medium text-slate-900 dark:text-slate-100 break-words">
+                      {stepById.get(selectedEdge.fromStepId)?.label || '上游节点'}{' '}
+                      <span className="text-slate-400">→</span>{' '}
+                      {stepById.get(selectedEdge.toStepId)?.label || '下游节点'}
+                    </div>
+                    {edgeRuntimeStatus[selectedEdge.id] && (
+                      <div
+                        className={`text-[11px] font-medium pt-0.5 ${
+                          edgeRuntimeStatus[selectedEdge.id] === 'matched'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        上次执行状态：
+                        {edgeRuntimeStatus[selectedEdge.id] === 'matched' ? '条件命中并触发' : '条件未命中（已跳过）'}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      分支触发条件
+                    </label>
+                    <select
+                      value={selectedEdge.conditionType}
+                      disabled={running}
+                      onChange={(e) =>
+                        handleUpdateEdge(selectedEdge.id, {
+                          conditionType: e.target.value as WorkflowEdgeConditionType,
+                        })
+                      }
+                      className="w-full px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="always">始终流转（默认并行/串行）</option>
+                      <option value="contains">上游输出包含关键词</option>
+                      <option value="not_contains">上游输出不包含关键词</option>
+                    </select>
+                  </div>
+
+                  {selectedEdge.conditionType !== 'always' && (
+                    <div>
+                      <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        匹配关键词（支持逗号或 | 分隔，任一命中即可）
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={120}
+                        disabled={running}
+                        value={selectedEdge.conditionValue}
+                        onChange={(e) =>
+                          handleUpdateEdge(selectedEdge.id, {
+                            conditionValue: e.target.value,
+                          })
+                        }
+                        placeholder="例如：高风险, 需人工复核 | 阻塞"
+                        className="w-full px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
+                      />
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        留空时默认放行。条件匹配不区分英文字母大小写。
+                      </p>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      连线说明标签（可选）
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={40}
+                      disabled={running}
+                      value={selectedEdge.label || ''}
+                      onChange={(e) =>
+                        handleUpdateEdge(selectedEdge.id, { label: e.target.value })
+                      }
+                      placeholder="例如：走风控审查分支"
+                      className="w-full px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      disabled={running}
+                      onClick={() => handleDeleteEdge(selectedEdge.id)}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-md hover:bg-red-100 dark:hover:bg-red-900/60 disabled:opacity-40"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>删除此连线</span>
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="space-y-4 text-slate-600 dark:text-slate-400 leading-relaxed">
+                  <div className="space-y-1.5">
+                    <div className="font-semibold text-slate-800 dark:text-slate-200">
+                      快速交互提示
+                    </div>
+                    <p>• 拖拽节点卡片可自由调整拓扑布局，拖曳空白处可平移画布。</p>
+                    <p>
+                      • 从节点<span className="font-medium text-blue-700 dark:text-blue-400">右侧蓝色圆点</span>拖向另一节点<span className="font-medium">左侧圆点</span>即可创建连线。
+                    </p>
+                    <p>• 同一上游连出多条线时，下游节点会自动并发（并行）执行。</p>
+                    <p>• 点击任意连线或中间「+ 条件」标签，可设置关键词分支条件。</p>
+                  </div>
+
+                  <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                    <div className="font-semibold text-slate-800 dark:text-slate-200">
+                      连线颜色图例
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="w-6 h-0.5 bg-slate-400 dark:bg-slate-500 rounded" />
+                      <span>常规串行 / 并行连线</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="w-6 h-0.5 border-t-2 border-dashed border-amber-500" />
+                      <span>带关键词条件的分支连线</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="w-6 h-0.5 bg-emerald-600 dark:bg-emerald-400 rounded" />
+                      <span>本次运行已命中的路径</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="w-6 h-0.5 border-t-2 border-dashed border-slate-300 dark:border-slate-600" />
+                      <span>本次运行已跳过的分支</span>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </aside>
+        )}
+      </div>
+    </div>
+  );
+}

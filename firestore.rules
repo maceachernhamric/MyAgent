@@ -115,12 +115,13 @@ service cloud.firestore {
 
     function isValidWorkflow(data) {
       return data.keys().hasAll(['ownerId', 'name', 'description', 'steps', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerId', 'name', 'description', 'steps', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'name', 'description', 'steps', 'edges', 'createdAt', 'updatedAt']) &&
         data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
         data.description is string && data.description.size() <= 300 &&
         data.steps is list && data.steps.size() >= 1 && data.steps.size() <= 8 &&
         data.steps[0] is map &&
+        (!('edges' in data) || (data.edges is list && data.edges.size() <= 24 && (data.edges.size() == 0 || data.edges[0] is map))) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -151,7 +152,7 @@ service cloud.firestore {
 
     function isValidMessage(data) {
       return data.keys().hasAll(['ownerId', 'role', 'content', 'model', 'latencyMs', 'citations', 'traceSteps', 'createdAt']) &&
-        data.keys().hasOnly(['ownerId', 'role', 'content', 'model', 'latencyMs', 'citations', 'traceSteps', 'knowledgeCitations', 'createdAt']) &&
+        data.keys().hasOnly(['ownerId', 'role', 'content', 'model', 'latencyMs', 'citations', 'traceSteps', 'knowledgeCitations', 'attachments', 'createdAt']) &&
         data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
         data.role in ['user', 'assistant'] &&
         data.content is string && data.content.size() <= 30000 &&
@@ -160,6 +161,7 @@ service cloud.firestore {
         data.citations is list && data.citations.size() <= 20 && (data.citations.size() == 0 || data.citations[0] is map) &&
         data.traceSteps is list && data.traceSteps.size() <= 40 && (data.traceSteps.size() == 0 || data.traceSteps[0] is map) &&
         (!('knowledgeCitations' in data) || (data.knowledgeCitations is list && data.knowledgeCitations.size() <= 12 && (data.knowledgeCitations.size() == 0 || data.knowledgeCitations[0] is map))) &&
+        (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 3 && (data.attachments.size() == 0 || data.attachments[0] is map))) &&
         data.createdAt is timestamp;
     }
 
@@ -361,7 +363,7 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'description', 'steps', 'updatedAt'
+          'name', 'description', 'steps', 'edges', 'updatedAt'
         ]);
       allow delete: if isVerified() && isValidId(workflowId) && existing().ownerId == request.auth.uid;
     }

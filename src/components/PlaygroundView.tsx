@@ -6,8 +6,12 @@ import {
   Check,
   Copy,
   ExternalLink,
+  FileText,
+  FlaskConical,
+  Image as ImageIcon,
   PanelRightClose,
   PanelRightOpen,
+  Paperclip,
   Pencil,
   Plus,
   RotateCcw,
@@ -19,9 +23,12 @@ import {
 } from 'lucide-react';
 import {
   AgentConfig,
+  ChatAttachmentPayload,
   ChatMessage,
   CitationItem,
   ConversationSummary,
+  EvalCase,
+  EvalSuite,
   KnowledgeCitation,
   KnowledgeDoc,
   TraceStep,
@@ -41,6 +48,7 @@ export interface StreamingDraft {
 interface PlaygroundViewProps {
   agents: AgentConfig[];
   knowledgeDocs: KnowledgeDoc[];
+  evalSuites: EvalSuite[];
   conversations: ConversationSummary[];
   activeAgentId: string | null;
   activeConversationId: string | null;
@@ -53,12 +61,15 @@ interface PlaygroundViewProps {
   onSelectConversation: (conversationId: string) => void;
   onNewConversation: () => void;
   onDeleteConversation: (conversationId: string) => void;
-  onSendMessage: (text: string) => Promise<void>;
+  onSendMessage: (text: string, attachments?: ChatAttachmentPayload[]) => Promise<void>;
   onStopGeneration: () => void;
   onEditAndResend: (messageId: string, newText: string) => Promise<void>;
   onRetryLastResponse: () => Promise<void>;
+  onAddEvalCase: (suiteId: string, newCase: Omit<EvalCase, 'id'>) => Promise<void>;
+  onCreateEvalSuiteWithCase: (name: string, newCase: Omit<EvalCase, 'id'>) => Promise<void>;
   onEditAgent: (agent: AgentConfig) => void;
   onGoToAgents: () => void;
+  onGoToEvals: () => void;
 }
 
 const TRACE_LABEL_MAP: Record<TraceStep['kind'], string> = {
@@ -69,9 +80,32 @@ const TRACE_LABEL_MAP: Record<TraceStep['kind'], string> = {
   tool_result: '函数返回',
 };
 
+const MAX_ATTACHMENTS = 3;
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_PDF_BYTES = 5 * 1024 * 1024;
+const MAX_TEXT_BYTES = 2 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const TEXT_EXT_RE = /\.(txt|md|markdown|json|csv)$/i;
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(new Error(`读取文件「${file.name}」失败`));
+    reader.readAsDataURL(file);
+  });
+}
+
 export function PlaygroundView({
   agents,
   knowledgeDocs,
+  evalSuites,
   conversations,
   activeAgentId,
   activeConversationId,
@@ -88,8 +122,11 @@ export function PlaygroundView({
   onStopGeneration,
   onEditAndResend,
   onRetryLastResponse,
+  onAddEvalCase,
+  onCreateEvalSuiteWithCase,
   onEditAgent,
   onGoToAgents,
+  onGoToEvals,
 }: PlaygroundViewProps) {
   const [input, setInput] = useState('');
   const [traceOpen, setTraceOpen] = useState(true);
@@ -98,6 +135,23 @@ export function PlaygroundView({
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  // Multimodal attachment state
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachmentPayload[]>([]);
+  const [attachmentError, setAttachmentError] = useState('');
+  const [dragOver, setDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // One-click convert Q&A to eval case modal state
+  const [evalModalOpen, setEvalModalOpen] = useState(false);
+  const [evalPrompt, setEvalPrompt] = useState('');
+  const [evalSuiteId, setEvalSuiteId] = useState<string>('');
+  const [newSuiteName, setNewSuiteName] = useState('');
+  const [evalKeywords, setEvalKeywords] = useState('');
+  const [evalCriteria, setEvalCriteria] = useState('');
+  const [evalSaving, setEvalSaving] = useState(false);
+  const [evalError, setEvalError] = useState('');
+  const [evalSavedHint, setEvalSavedHint] = useState(false);
 
   const activeAgent = useMemo(
     () => agents.find((a) => a.id === activeAgentId) || agents[0] || null,
@@ -154,13 +208,198 @@ export function PlaygroundView({
     }
   };
 
+  const appendFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    setAttachmentError('');
+
+    const remaining = MAX_ATTACHMENTS - pendingAttachments.length;
+    if (remaining <= 0) {
+      setAttachmentError(`单条消息最多添加 ${MAX_ATTACHMENTS} 个附件。`);
+      return;
+    }
+
+    const accepted: ChatAttachmentPayload[] = [];
+    const errors: string[] = [];
+
+    for (const file of files.slice(0, remaining)) {
+      const mime = (file.type || '').toLowerCase();
+      if (ALLOWED_IMAGE_TYPES.has(mime)) {
+        if (file.size > MAX_IMAGE_BYTES) {
+          errors.push(`图片「${file.name}」超过 4 MB 限制。`);
+          continue;
+        }
+        try {
+          const dataUrl = await readFileAsDataUrl(file);
+          const commaIdx = dataUrl.indexOf(',');
+          const dataBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+          if (!dataBase64) throw new Error('编码失败');
+          accepted.push({
+            name: file.name || 'clipboard-image.png',
+            mimeType: mime,
+            kind: 'image',
+            sizeBytes: file.size,
+            dataBase64,
+            previewUrl: dataUrl,
+          });
+        } catch {
+          errors.push(`无法读取图片「${file.name}」。`);
+        }
+      } else if (mime === 'application/pdf' || /\.pdf$/i.test(file.name)) {
+        if (file.size > MAX_PDF_BYTES) {
+          errors.push(`PDF「${file.name}」超过 5 MB 限制。`);
+          continue;
+        }
+        try {
+          const dataUrl = await readFileAsDataUrl(file);
+          const commaIdx = dataUrl.indexOf(',');
+          const dataBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+          if (!dataBase64) throw new Error('编码失败');
+          accepted.push({
+            name: file.name,
+            mimeType: 'application/pdf',
+            kind: 'pdf',
+            sizeBytes: file.size,
+            dataBase64,
+          });
+        } catch {
+          errors.push(`无法读取 PDF「${file.name}」。`);
+        }
+      } else if (
+        mime.startsWith('text/') ||
+        mime === 'application/json' ||
+        TEXT_EXT_RE.test(file.name)
+      ) {
+        if (file.size > MAX_TEXT_BYTES) {
+          errors.push(`文本文件「${file.name}」超过 2 MB 限制。`);
+          continue;
+        }
+        try {
+          const textContent = (await file.text()).slice(0, 24000);
+          accepted.push({
+            name: file.name,
+            mimeType: mime || 'text/plain',
+            kind: 'text',
+            sizeBytes: file.size,
+            textContent,
+          });
+        } catch {
+          errors.push(`无法读取文本文件「${file.name}」。`);
+        }
+      } else {
+        errors.push(`不支持的文件格式：${file.name}（支持 PNG/JPEG/WebP、PDF 及 TXT/MD/JSON/CSV）。`);
+      }
+    }
+
+    if (files.length > remaining) {
+      errors.push(`最多同时附加 ${MAX_ATTACHMENTS} 个文件，超出的已自动忽略。`);
+    }
+    if (accepted.length > 0) {
+      setPendingAttachments((prev) => [...prev, ...accepted].slice(0, MAX_ATTACHMENTS));
+    }
+    if (errors.length > 0) {
+      setAttachmentError(errors.join(' '));
+    }
+  };
+
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const list = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    void appendFiles(list);
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      void appendFiles(files);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setDragOver(false);
+    const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    void appendFiles(files);
+  };
+
+  const openConvertToEvalModal = (assistantMsgIndex: number) => {
+    let promptText = '';
+    for (let i = assistantMsgIndex - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') {
+        promptText = messages[i].content;
+        break;
+      }
+    }
+    const targetSuite = evalSuites[0]?.id || '__new__';
+    setEvalPrompt(promptText);
+    setEvalSuiteId(targetSuite);
+    setNewSuiteName(activeAgent ? `${activeAgent.name} 回归集` : '对话转存评测集');
+    setEvalKeywords('');
+    setEvalCriteria('');
+    setEvalError('');
+    setEvalSavedHint(false);
+    setEvalModalOpen(true);
+  };
+
+  const handleSaveEvalCase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const promptTrimmed = evalPrompt.trim();
+    if (!promptTrimmed) {
+      setEvalError('请输入测试问题。');
+      return;
+    }
+    if (evalSuiteId === '__new__' && !newSuiteName.trim()) {
+      setEvalError('请输入新建评测集的名称。');
+      return;
+    }
+    const keywords = evalKeywords
+      .split(/[,，、\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 12);
+
+    const newCase: Omit<EvalCase, 'id'> = {
+      prompt: promptTrimmed.slice(0, 4000),
+      expectedKeywords: keywords,
+      judgeCriteria: evalCriteria.trim().slice(0, 1000),
+    };
+
+    setEvalSaving(true);
+    setEvalError('');
+    try {
+      if (evalSuiteId === '__new__') {
+        await onCreateEvalSuiteWithCase(newSuiteName.trim(), newCase);
+      } else {
+        await onAddEvalCase(evalSuiteId, newCase);
+      }
+      setEvalSavedHint(true);
+    } catch (err) {
+      setEvalError(err instanceof Error ? err.message : '保存评测用例失败');
+    } finally {
+      setEvalSaving(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = input.trim();
-    if (!trimmed || sending || !activeAgent) return;
+    if ((!trimmed && pendingAttachments.length === 0) || sending || !activeAgent) return;
+    const toSend = pendingAttachments;
+    const finalPrompt = trimmed || '请分析附件内容。';
     setInput('');
+    setPendingAttachments([]);
+    setAttachmentError('');
     setSelectedMsgId(null);
-    await onSendMessage(trimmed);
+    await onSendMessage(finalPrompt, toSend.length > 0 ? toSend : undefined);
   };
 
   const handleConfirmEdit = async (messageId: string) => {
@@ -488,7 +727,7 @@ export function PlaygroundView({
             </div>
           ) : (
             <div className="max-w-3xl mx-auto space-y-6">
-              {messages.map((msg) => {
+              {messages.map((msg, msgIndex) => {
                 const isUser = msg.role === 'user';
                 const isInspected = !isUser && !sending && inspectedMessage?.id === msg.id;
                 const isLastMessage = msg.id === lastMessageId;
@@ -528,6 +767,26 @@ export function PlaygroundView({
                         </div>
                       ) : (
                         <>
+                          {msg.attachments && msg.attachments.length > 0 && (
+                            <div className="flex flex-wrap justify-end gap-1.5 max-w-[82%]">
+                              {msg.attachments.map((att, idx) => (
+                                <span
+                                  key={`${msg.id}-att-${idx}`}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-md"
+                                >
+                                  {att.kind === 'image' ? (
+                                    <ImageIcon className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />
+                                  ) : (
+                                    <FileText className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
+                                  )}
+                                  <span className="max-w-[160px] truncate">{att.name}</span>
+                                  <span className="text-slate-400 tabular-nums shrink-0">
+                                    {formatBytes(att.sizeBytes)}
+                                  </span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
                           <div className="max-w-[82%] px-4 py-3 text-sm leading-relaxed text-white bg-blue-700 rounded-2xl rounded-tr-sm whitespace-pre-wrap">
                             {msg.content}
                           </div>
@@ -576,7 +835,18 @@ export function PlaygroundView({
                           </>
                         )}
                       </div>
-                      <div className="flex items-center gap-3 shrink-0">
+                      <div className="flex items-center gap-3 shrink-0 flex-wrap justify-end">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openConvertToEvalModal(msgIndex);
+                          }}
+                          className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 whitespace-nowrap"
+                        >
+                          <FlaskConical className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">转为评测用例</span>
+                        </button>
                         {isLastMessage && !sending && (
                           <button
                             type="button"
@@ -821,41 +1091,126 @@ export function PlaygroundView({
 
         <form
           onSubmit={handleSubmit}
-          className="px-5 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 shrink-0"
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!dragOver) setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={handleDrop}
+          className={`px-5 py-4 border-t transition-colors shrink-0 ${
+            dragOver
+              ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-950/40'
+              : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900'
+          }`}
         >
-          <div className="max-w-3xl mx-auto flex items-end gap-3">
-            <textarea
-              rows={2}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSubmit(e);
-                }
-              }}
-              placeholder="输入任务或问题（Enter 发送，Shift + Enter 换行）"
-              className="flex-1 px-3.5 py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-none"
-            />
-            {sending ? (
+          <div className="max-w-3xl mx-auto space-y-2.5">
+            {pendingAttachments.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {pendingAttachments.map((att, idx) => (
+                  <div
+                    key={`pending-${idx}-${att.name}`}
+                    className="inline-flex items-center gap-2 pl-2 pr-1.5 py-1 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200"
+                  >
+                    {att.kind === 'image' && att.previewUrl ? (
+                      <img
+                        src={att.previewUrl}
+                        alt={att.name}
+                        className="w-7 h-7 rounded object-cover border border-slate-200 dark:border-slate-600 shrink-0"
+                      />
+                    ) : (
+                      <FileText className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                    )}
+                    <div className="min-w-0">
+                      <div className="max-w-[140px] truncate font-medium">{att.name}</div>
+                      <div className="text-[10px] text-slate-400 tabular-nums">
+                        {formatBytes(att.sizeBytes)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingAttachments((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                      aria-label={`移除附件 ${att.name}`}
+                      className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {attachmentError && (
+              <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg">
+                <span>{attachmentError}</span>
+                <button
+                  type="button"
+                  onClick={() => setAttachmentError('')}
+                  className="text-red-500 hover:text-red-700 dark:hover:text-red-200 shrink-0"
+                  aria-label="关闭提示"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            <div className="flex items-end gap-2.5">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept="image/png,image/jpeg,image/webp,application/pdf,.txt,.md,.markdown,.json,.csv"
+                onChange={handleFileInputChange}
+                className="hidden"
+              />
               <button
                 type="button"
-                onClick={onStopGeneration}
-                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-900 rounded-xl hover:bg-red-100 dark:hover:bg-red-900/60 transition-colors whitespace-nowrap shrink-0 h-11"
+                disabled={sending || pendingAttachments.length >= MAX_ATTACHMENTS}
+                onClick={() => fileInputRef.current?.click()}
+                title="上传图片、PDF 或文本文件（最多 3 个，支持粘贴图片或拖拽）"
+                aria-label="上传附件"
+                className="inline-flex items-center justify-center w-11 h-11 text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 transition-colors shrink-0"
               >
-                <Square className="w-3.5 h-3.5 fill-current" />
-                <span>停止生成</span>
+                <Paperclip className="w-4 h-4" />
               </button>
-            ) : (
-              <button
-                type="submit"
-                disabled={!input.trim()}
-                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium text-white bg-blue-700 rounded-xl hover:bg-blue-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 h-11"
-              >
-                <Send className="w-4 h-4" />
-                <span>发送</span>
-              </button>
-            )}
+              <textarea
+                rows={2}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onPaste={handlePaste}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSubmit(e);
+                  }
+                }}
+                placeholder="输入问题，或粘贴/拖拽图片、PDF、文本文件（Enter 发送）"
+                className="flex-1 px-3.5 py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-none"
+              />
+              {sending ? (
+                <button
+                  type="button"
+                  onClick={onStopGeneration}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-900 rounded-xl hover:bg-red-100 dark:hover:bg-red-900/60 transition-colors whitespace-nowrap shrink-0 h-11"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                  <span>停止生成</span>
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!input.trim() && pendingAttachments.length === 0}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium text-white bg-blue-700 rounded-xl hover:bg-blue-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 h-11"
+                >
+                  <Send className="w-4 h-4" />
+                  <span>发送</span>
+                </button>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-400 dark:text-slate-500">
+              支持 PNG/JPEG/WebP（≤4 MB）、PDF（≤5 MB）、TXT/MD/JSON/CSV（≤2 MB），单条最多 3 个；云端仅保存附件元信息。
+            </p>
           </div>
         </form>
       </div>
@@ -878,6 +1233,172 @@ export function PlaygroundView({
           <aside className="relative w-80 max-w-[90vw] h-full bg-slate-50 dark:bg-slate-950 border-l border-slate-200 dark:border-slate-800 z-10 shadow-xl">
             {tracePanelContent}
           </aside>
+        </div>
+      )}
+
+      {/* Convert Q&A to Eval Case Modal */}
+      {evalModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-slate-900/40 dark:bg-black/65 backdrop-blur-[1px]"
+            onClick={() => !evalSaving && setEvalModalOpen(false)}
+            aria-hidden="true"
+          />
+          <div className="relative z-10 w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <FlaskConical className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  转为评测用例
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={evalSaving}
+                onClick={() => setEvalModalOpen(false)}
+                aria-label="关闭"
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-md"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {evalSavedHint ? (
+              <div className="p-6 text-center space-y-4">
+                <div className="inline-flex items-center justify-center w-10 h-10 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400">
+                  <Check className="w-5 h-5" />
+                </div>
+                <div>
+                  <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    已成功加入评测集
+                  </h4>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    你可以在「评测集」中立即对该用例发起批量回归测试。
+                  </p>
+                </div>
+                <div className="flex items-center justify-center gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setEvalModalOpen(false)}
+                    className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700"
+                  >
+                    继续调试
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEvalModalOpen(false);
+                      onGoToEvals();
+                    }}
+                    className="px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800"
+                  >
+                    前往评测集
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleSaveEvalCase} className="p-5 space-y-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                    目标评测集
+                  </label>
+                  <select
+                    value={evalSuiteId}
+                    onChange={(e) => setEvalSuiteId(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  >
+                    {evalSuites.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}（{s.cases.length}/25 条用例）
+                      </option>
+                    ))}
+                    <option value="__new__">+ 新建评测集...</option>
+                  </select>
+                </div>
+
+                {evalSuiteId === '__new__' && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      新评测集名称 <span className="text-red-600">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={newSuiteName}
+                      onChange={(e) => setNewSuiteName(e.target.value)}
+                      placeholder="例如：核心问答回归集"
+                      className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                    测试问题（Prompt）<span className="text-red-600">*</span>
+                  </label>
+                  <textarea
+                    rows={3}
+                    maxLength={4000}
+                    value={evalPrompt}
+                    onChange={(e) => setEvalPrompt(e.target.value)}
+                    placeholder="输入待回归测试的用户提问..."
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-y"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                    期望关键词（可选，逗号分隔）
+                  </label>
+                  <input
+                    type="text"
+                    value={evalKeywords}
+                    onChange={(e) => setEvalKeywords(e.target.value)}
+                    placeholder="例如：风险, 方案, 预算"
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                    评分标准（可选）
+                  </label>
+                  <textarea
+                    rows={2}
+                    maxLength={1000}
+                    value={evalCriteria}
+                    onChange={(e) => setEvalCriteria(e.target.value)}
+                    placeholder="例如：需准确引用数据并给出至少 3 条可执行建议"
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-y"
+                  />
+                </div>
+
+                {evalError && (
+                  <p className="text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
+                    {evalError}
+                  </p>
+                )}
+
+                <div className="flex items-center justify-end gap-2.5 pt-2">
+                  <button
+                    type="button"
+                    disabled={evalSaving}
+                    onClick={() => setEvalModalOpen(false)}
+                    className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={evalSaving}
+                    className="px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60"
+                  >
+                    {evalSaving ? '保存中...' : '保存为评测用例'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
         </div>
       )}
     </div>

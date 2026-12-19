@@ -1,5 +1,15 @@
-import { useMemo, useState } from 'react';
-import { Copy, MessageSquare, Pencil, Plus, Search, Trash2, Download } from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
+import {
+  Copy,
+  Download,
+  FileJson,
+  MessageSquare,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import { AgentCategory, AgentConfig } from '../types/agent';
 import { CATEGORY_LABELS, TOOL_NAME_MAP } from '../lib/toolsCatalog';
 import { AgentAvatar } from './AgentAvatar';
@@ -14,6 +24,8 @@ interface AgentsViewProps {
   onDelete: (agentId: string) => void;
   onChat: (agent: AgentConfig) => void;
   onImportTemplates: () => void;
+  onExportAgents: () => void;
+  onImportAgents: (rawJson: string) => Promise<void>;
 }
 
 const FILTER_TABS: Array<{ value: 'all' | AgentCategory; label: string }> = [
@@ -36,10 +48,21 @@ export function AgentsView({
   onDelete,
   onChat,
   onImportTemplates,
+  onExportAgents,
+  onImportAgents,
 }: AgentsViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'all' | AgentCategory>('all');
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleJsonFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const text = await file.text();
+    await onImportAgents(text);
+  };
 
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -75,8 +98,8 @@ export function AgentsView({
           ))}
         </div>
 
-        <div className="flex items-center gap-3">
-          <div className="relative flex-1 sm:w-64 sm:flex-none">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="relative flex-1 sm:w-56 sm:flex-none">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
@@ -86,16 +109,41 @@ export function AgentsView({
               className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
             />
           </div>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={handleJsonFileChange}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>导入 JSON</span>
+          </button>
           {agents.length > 0 && (
-            <button
-              type="button"
-              onClick={onImportTemplates}
-              disabled={importing}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Download className="w-4 h-4" />
-              <span>{importing ? '导入中...' : '导入模板'}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={onExportAgents}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                <FileJson className="w-3.5 h-3.5" />
+                <span>导出 JSON</span>
+              </button>
+              <button
+                type="button"
+                onClick={onImportTemplates}
+                disabled={importing}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{importing ? '导入中...' : '导入模板'}</span>
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -149,6 +197,14 @@ export function AgentsView({
             >
               <Plus className="w-4 h-4" />
               <span>从空白新建 Agent</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Upload className="w-4 h-4" />
+              <span>导入 JSON 配置</span>
             </button>
           </div>
         </div>
