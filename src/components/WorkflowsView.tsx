@@ -7,16 +7,20 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Copy,
   ExternalLink,
   FileJson,
   GitBranch,
   History,
   Pause,
   Pencil,
+  Pin,
+  PinOff,
   Play,
   Plus,
   RotateCcw,
   SkipForward,
+  Sparkles,
   Square,
   Trash2,
   Upload,
@@ -48,7 +52,7 @@ import {
   makeStepId,
   validateDag,
 } from '../lib/workflowGraph';
-import { WorkflowCanvas } from './WorkflowCanvas';
+import { WorkflowCanvas, type CanvasEdgeRuntime } from './WorkflowCanvas';
 
 interface WorkflowsViewProps {
   workflows: WorkflowConfig[];
@@ -60,6 +64,8 @@ interface WorkflowsViewProps {
   onCreateWorkflow: (input: WorkflowDraftInput) => Promise<WorkflowConfig>;
   onUpdateWorkflow: (id: string, input: WorkflowDraftInput) => Promise<void>;
   onDeleteWorkflow: (id: string) => Promise<void>;
+  onDuplicateWorkflow: (wf: WorkflowConfig) => Promise<void>;
+  onTogglePinWorkflow: (wf: WorkflowConfig) => Promise<void>;
   onSaveWorkflowRun: (
     input: Omit<WorkflowRunRecord, 'id' | 'ownerId' | 'createdAt'>
   ) => Promise<WorkflowRunRecord | void>;
@@ -116,6 +122,8 @@ export function WorkflowsView({
   onCreateWorkflow,
   onUpdateWorkflow,
   onDeleteWorkflow,
+  onDuplicateWorkflow,
+  onTogglePinWorkflow,
   onSaveWorkflowRun,
   onDeleteWorkflowRun,
   onRecordWorkflowRun,
@@ -148,8 +156,8 @@ export function WorkflowsView({
   const [running, setRunning] = useState(false);
   const [runError, setRunError] = useState('');
   const [stepStates, setStepStates] = useState<StepRuntimeState[]>([]);
-  const [edgeRuntimeStatus, setEdgeRuntimeStatus] = useState<
-    Record<string, 'matched' | 'skipped'>
+  const [edgeRuntimeMeta, setEdgeRuntimeMeta] = useState<
+    Record<string, CanvasEdgeRuntime>
   >({});
   const [totalLatencyMs, setTotalLatencyMs] = useState<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -467,7 +475,7 @@ export function WorkflowsView({
         }
       }
     } else {
-      setEdgeRuntimeStatus({});
+      setEdgeRuntimeMeta({});
     }
 
     setStepStates(
@@ -516,8 +524,16 @@ export function WorkflowsView({
           if (event === 'edge.status') {
             const edgeId = typeof payload.edgeId === 'string' ? payload.edgeId : '';
             const status = payload.status === 'skipped' ? 'skipped' : 'matched';
+            const aiJudged = payload.aiJudged === true;
+            const confidence =
+              typeof payload.confidence === 'number' ? payload.confidence : undefined;
+            const reason =
+              typeof payload.reason === 'string' ? payload.reason : undefined;
             if (edgeId) {
-              setEdgeRuntimeStatus((prev) => ({ ...prev, [edgeId]: status }));
+              setEdgeRuntimeMeta((prev) => ({
+                ...prev,
+                [edgeId]: { status, aiJudged, confidence, reason },
+              }));
             }
           } else if (event === 'step.start' && (sid || idx >= 0)) {
             const parallelCount =
@@ -874,7 +890,7 @@ export function WorkflowsView({
                   onClick={() => {
                     setSelectedId(wf.id);
                     setStepStates([]);
-                    setEdgeRuntimeStatus({});
+                    setEdgeRuntimeMeta({});
                     setRunError('');
                     setTotalLatencyMs(null);
                     setSelectedRunId(null);
@@ -887,11 +903,16 @@ export function WorkflowsView({
                       : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
                   }`}
                 >
-                  <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                    {wf.name}
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    {wf.pinned && (
+                      <Pin className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                    )}
+                    <span className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {wf.name}
+                    </span>
                   </div>
                   <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums truncate">
-                    {wf.steps.length} 节点 · {wfSummary.maxParallel > 1 ? `并行×${wfSummary.maxParallel}` : wfSummary.conditionalCount > 0 ? '条件分支' : '串行'}
+                    {wf.steps.length} 节点 · {wfSummary.maxParallel > 1 ? `并行×${wfSummary.maxParallel}` : wfEdges.some((e) => e.conditionType === 'ai_condition') ? 'AI 路由' : wfSummary.conditionalCount > 0 ? '条件分支' : '串行'}
                     {runCount > 0 ? ` · ${runCount} 条历史` : ''}
                   </div>
                 </button>
@@ -935,7 +956,7 @@ export function WorkflowsView({
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
                   {confirmDeleteId === selectedWorkflow.id ? (
                     <>
                       <button
@@ -959,6 +980,37 @@ export function WorkflowsView({
                     </>
                   ) : (
                     <>
+                      <button
+                        type="button"
+                        onClick={() => void onTogglePinWorkflow(selectedWorkflow)}
+                        title={selectedWorkflow.pinned ? '取消置顶' : '置顶工作流'}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap ${
+                          selectedWorkflow.pinned
+                            ? 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800 hover:bg-amber-100 dark:hover:bg-amber-900/50'
+                            : 'text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {selectedWorkflow.pinned ? (
+                          <>
+                            <PinOff className="w-3.5 h-3.5" />
+                            <span>取消置顶</span>
+                          </>
+                        ) : (
+                          <>
+                            <Pin className="w-3.5 h-3.5" />
+                            <span>置顶</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void onDuplicateWorkflow(selectedWorkflow)}
+                        title="克隆工作流"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>克隆</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => openEditEditor(selectedWorkflow)}
@@ -1041,9 +1093,18 @@ export function WorkflowsView({
                   {activeTopologySummary.conditionalCount > 0 && (
                     <>
                       <span className="text-slate-300 dark:text-slate-600">·</span>
-                      <span className="text-amber-700 dark:text-amber-400 font-medium tabular-nums">
-                        {activeTopologySummary.conditionalCount} 条条件分支
-                      </span>
+                      {draftEdges.some((e) => e.conditionType === 'ai_condition') ? (
+                        <span className="inline-flex items-center gap-1 text-violet-700 dark:text-violet-400 font-medium tabular-nums">
+                          <Sparkles className="w-3 h-3" />
+                          <span>
+                            {draftEdges.filter((e) => e.conditionType === 'ai_condition').length} 条 AI 语义路由
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="text-amber-700 dark:text-amber-400 font-medium tabular-nums">
+                          {activeTopologySummary.conditionalCount} 条条件分支
+                        </span>
+                      )}
                     </>
                   )}
                   {graphDirty && (
@@ -1441,7 +1502,7 @@ export function WorkflowsView({
                     steps={draftSteps}
                     edges={draftEdges}
                     stepStates={stepStates}
-                    edgeRuntimeStatus={edgeRuntimeStatus}
+                    edgeRuntimeMeta={edgeRuntimeMeta}
                     running={running}
                     dirty={graphDirty}
                     saving={savingGraph}

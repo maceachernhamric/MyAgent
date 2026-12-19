@@ -27,6 +27,126 @@ const ai = new GoogleGenAI({
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
 
+// Decisions API (gemini-decision-2) requires v1beta on @google/genai 3.x+
+const decisionsAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
+
+// Audio Transcription (gemini-3.5-transcribe) & TTS (gemini-3.8-flash-lite-tts) require v1beta
+const audioAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
+
+interface EdgeEvaluationResult {
+  matched: boolean;
+  aiJudged: boolean;
+  confidence?: number;
+  reason?: string;
+}
+
+async function evaluateOutgoingEdges(
+  outgoingEdges: WorkflowEdge[],
+  outputText: string,
+  userInput: string
+): Promise<Map<string, EdgeEvaluationResult>> {
+  const results = new Map<string, EdgeEvaluationResult>();
+  const aiEdges: WorkflowEdge[] = [];
+
+  for (const edge of outgoingEdges) {
+    if (edge.conditionType === 'ai_condition') {
+      const rule = (edge.conditionValue || '').trim();
+      if (!rule) {
+        results.set(edge.id, {
+          matched: true,
+          aiJudged: false,
+          reason: '未填写判断条件，默认放行',
+        });
+      } else {
+        aiEdges.push(edge);
+      }
+    } else {
+      const matched = evaluateEdgeCondition(edge, outputText);
+      results.set(edge.id, { matched, aiJudged: false });
+    }
+  }
+
+  if (aiEdges.length === 0) return results;
+
+  try {
+    const questions: Record<
+      string,
+      {
+        type: 'noul';
+        instructions: string;
+        criteria: { true_description: string; false_description: string };
+      }
+    > = {};
+
+    aiEdges.forEach((edge, idx) => {
+      const criterion = edge.conditionValue.trim().slice(0, 200);
+      questions[`edge_${idx}`] = {
+        type: 'noul',
+        instructions: `Based on the upstream agent output (and original task context), does this routing condition hold true: "${criterion}"?`,
+        criteria: {
+          true_description: `The upstream agent output clearly satisfies: ${criterion}`,
+          false_description: `The upstream agent output does not satisfy: ${criterion}`,
+        },
+      };
+    });
+
+    const decisionRes = await decisionsAi.decisions.create({
+      model: 'gemini-decision-2',
+      input: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            original_task: userInput.slice(0, 1200),
+            upstream_agent_output: outputText.slice(0, 6000),
+          }),
+        },
+      ],
+      questions,
+    });
+
+    aiEdges.forEach((edge, idx) => {
+      const answer = decisionRes.answers?.[`edge_${idx}`];
+      if (answer && answer.type === 'noul') {
+        const prob = answer.noul;
+        const conf = Math.round(answer.confidence * 100);
+        const matched = prob >= 0.5;
+        results.set(edge.id, {
+          matched,
+          aiJudged: true,
+          confidence: conf,
+          reason: matched ? `AI 语义命中（置信度 ${conf}%）` : `AI 语义未命中（置信度 ${conf}%）`,
+        });
+      } else {
+        results.set(edge.id, {
+          matched: false,
+          aiJudged: true,
+          confidence: 0,
+          reason: 'AI 路由未返回有效结论',
+        });
+      }
+    });
+  } catch (err) {
+    console.error('[Decisions API Routing Error]', err);
+    for (const edge of aiEdges) {
+      results.set(edge.id, {
+        matched: false,
+        aiJudged: true,
+        reason: 'AI 路由调用失败，已跳过该分支',
+      });
+    }
+  }
+
+  return results;
+}
+
 const ALLOWED_MODELS = new Set(['gemini-helium', 'gemini-3.5-flash-lite']);
 const ALLOWED_THINKING_LEVELS = new Set(['minimal', 'low', 'medium', 'high']);
 const ALLOWED_TOOLS = new Set([
@@ -1609,14 +1729,19 @@ async function startServer() {
             resolvedStatus.set(stepId, 'done');
             completedOrder.push(stepId);
             remaining.delete(stepId);
-            for (const outEdge of outgoingById.get(stepId) || []) {
-              const matched = evaluateEdgeCondition(outEdge, cachedOutput);
-              edgeStatus.set(outEdge.id, matched ? 'matched' : 'skipped');
+            const outEdges = outgoingById.get(stepId) || [];
+            const evalMap = await evaluateOutgoingEdges(outEdges, cachedOutput, userInput);
+            for (const outEdge of outEdges) {
+              const ev = evalMap.get(outEdge.id) || { matched: true, aiJudged: false };
+              edgeStatus.set(outEdge.id, ev.matched ? 'matched' : 'skipped');
               writeSse(res, 'edge.status', {
                 edgeId: outEdge.id,
                 fromStepId: outEdge.fromStepId,
                 toStepId: outEdge.toStepId,
-                status: matched ? 'matched' : 'skipped',
+                status: ev.matched ? 'matched' : 'skipped',
+                aiJudged: ev.aiJudged,
+                ...(typeof ev.confidence === 'number' ? { confidence: ev.confidence } : {}),
+                ...(ev.reason ? { reason: ev.reason } : {}),
               });
             }
             continue;
@@ -1756,14 +1881,19 @@ async function startServer() {
                 traceSteps: stepResult.traceSteps,
               });
 
-              for (const outEdge of outgoingById.get(stepId) || []) {
-                const matched = evaluateEdgeCondition(outEdge, stepResult.outputText);
-                edgeStatus.set(outEdge.id, matched ? 'matched' : 'skipped');
+              const outEdges = outgoingById.get(stepId) || [];
+              const evalMap = await evaluateOutgoingEdges(outEdges, stepResult.outputText, userInput);
+              for (const outEdge of outEdges) {
+                const ev = evalMap.get(outEdge.id) || { matched: true, aiJudged: false };
+                edgeStatus.set(outEdge.id, ev.matched ? 'matched' : 'skipped');
                 writeSse(res, 'edge.status', {
                   edgeId: outEdge.id,
                   fromStepId: outEdge.fromStepId,
                   toStepId: outEdge.toStepId,
-                  status: matched ? 'matched' : 'skipped',
+                  status: ev.matched ? 'matched' : 'skipped',
+                  aiJudged: ev.aiJudged,
+                  ...(typeof ev.confidence === 'number' ? { confidence: ev.confidence } : {}),
+                  ...(ev.reason ? { reason: ev.reason } : {}),
                 });
               }
             } catch (stepErr) {
@@ -2177,6 +2307,124 @@ async function startServer() {
       writeSse(res, 'eval.error', { message: formatted.message });
     } finally {
       if (!res.writableEnded) res.end();
+    }
+  });
+
+  // Real Gemini Audio Transcription (gemini-3.5-transcribe)
+  app.post('/api/audio/transcribe', async (req, res) => {
+    try {
+      const body = req.body as { dataBase64?: unknown; mimeType?: unknown };
+      const dataBase64 = typeof body?.dataBase64 === 'string' ? body.dataBase64.trim() : '';
+      const rawMime = typeof body?.mimeType === 'string' ? body.mimeType.split(';')[0].trim().toLowerCase() : '';
+      const allowedAudioMimes = new Set([
+        'audio/webm',
+        'audio/mp4',
+        'audio/wav',
+        'audio/x-wav',
+        'audio/ogg',
+        'audio/mp3',
+        'audio/mpeg',
+      ]);
+
+      if (!dataBase64) {
+        res.status(400).json({ error: '音频内容为空，请重新录制。' });
+        return;
+      }
+      if (dataBase64.length > 10_000_000) {
+        res.status(400).json({ error: '录音文件过大，请控制在 60 秒以内。' });
+        return;
+      }
+      const mimeType = allowedAudioMimes.has(rawMime) ? rawMime : 'audio/webm';
+
+      const interaction = await audioAi.interactions.create({
+        model: 'gemini-3.5-transcribe',
+        input: [
+          {
+            type: 'audio',
+            data: dataBase64,
+            mime_type: mimeType,
+          },
+          {
+            type: 'text',
+            text: '请准确将这段语音转写为简体中文文本（保留中英文专有名词与标点），仅返回转写文本本身。',
+          },
+        ],
+      });
+
+      const text = (interaction.output_text || '').trim();
+      res.json({ text });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      console.error('[Audio Transcribe Error]', err);
+      res.status(formatted.status || 500).json({ error: formatted.message });
+    }
+  });
+
+  // Real Gemini Text-to-Speech (gemini-3.8-flash-lite-tts) returning WAV base64
+  app.post('/api/audio/tts', async (req, res) => {
+    try {
+      const body = req.body as { text?: unknown; voice?: unknown };
+      const rawText = typeof body?.text === 'string' ? body.text : '';
+      // Strip markdown formatting for cleaner natural speech reading
+      const cleanText = rawText
+        .replace(/```[\s\S]*?```/g, '（代码块已略过）')
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+        .replace(/[#>*_~|-]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 2200);
+
+      if (!cleanText) {
+        res.status(400).json({ error: '没有可朗读的文本内容。' });
+        return;
+      }
+
+      const allowedVoices = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
+      const voice =
+        typeof body?.voice === 'string' && allowedVoices.has(body.voice)
+          ? body.voice
+          : 'Kore';
+
+      const interaction = await audioAi.interactions.create({
+        model: 'gemini-3.8-flash-lite-tts',
+        input: [
+          {
+            type: 'text',
+            text: cleanText,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: '自然流畅、清晰沉稳的中文播报语气',
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: 'zh-CN',
+              voice,
+            },
+          ],
+        },
+      } as never);
+
+      const audio = interaction.output_audio;
+      if (!audio?.data) {
+        res.status(502).json({ error: '语音合成未返回音频数据，请重试。' });
+        return;
+      }
+      res.json({
+        audioBase64: audio.data,
+        mimeType: 'audio/wav',
+      });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      console.error('[Audio TTS Error]', err);
+      res.status(formatted.status || 500).json({ error: formatted.message });
     }
   });
 

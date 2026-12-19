@@ -94,7 +94,11 @@ export async function listAgents(uid: string): Promise<AgentConfig[]> {
     const snap = await getDocs(q);
     return snap.docs
       .map((d) => ({ id: d.id, ...(d.data() as Omit<AgentConfig, 'id'>) }))
-      .sort((a, b) => getMillis(b.updatedAt) - getMillis(a.updatedAt));
+      .sort((a, b) => {
+        const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+        if (pinDiff !== 0) return pinDiff;
+        return getMillis(b.updatedAt) - getMillis(a.updatedAt);
+      });
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'agents');
   }
@@ -119,6 +123,7 @@ export async function createAgent(uid: string, input: AgentDraftInput): Promise<
       .map((p) => clamp(p, 200))
       .filter(Boolean)
       .slice(0, 6),
+    ...(typeof input.pinned === 'boolean' ? { pinned: input.pinned } : {}),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
@@ -155,10 +160,23 @@ export async function updateAgent(
       .map((p) => clamp(p, 200))
       .filter(Boolean)
       .slice(0, 6),
+    ...(typeof input.pinned === 'boolean' ? { pinned: input.pinned } : {}),
     updatedAt: serverTimestamp(),
   };
   try {
     await updateDoc(doc(db, 'agents', agentId), updateData);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function toggleAgentPinned(agentId: string, pinned: boolean): Promise<void> {
+  const path = `agents/${agentId}`;
+  try {
+    await updateDoc(doc(db, 'agents', agentId), {
+      pinned,
+      updatedAt: serverTimestamp(),
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -582,7 +600,11 @@ export async function listWorkflows(uid: string): Promise<WorkflowConfig[]> {
     const snap = await getDocs(q);
     return snap.docs
       .map((d) => ({ id: d.id, ...(d.data() as Omit<WorkflowConfig, 'id'>) }))
-      .sort((a, b) => getMillis(b.updatedAt) - getMillis(a.updatedAt));
+      .sort((a, b) => {
+        const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+        if (pinDiff !== 0) return pinDiff;
+        return getMillis(b.updatedAt) - getMillis(a.updatedAt);
+      });
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'workflows');
   }
@@ -624,7 +646,7 @@ function sanitizeWorkflowEdges(
     id: string;
     fromStepId: string;
     toStepId: string;
-    conditionType: 'always' | 'contains' | 'not_contains';
+    conditionType: 'always' | 'contains' | 'not_contains' | 'ai_condition';
     conditionValue: string;
     label?: string;
   }> = [];
@@ -634,15 +656,17 @@ function sanitizeWorkflowEdges(
     const key = `${e.fromStepId}-->${e.toStepId}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const conditionType: 'always' | 'contains' | 'not_contains' =
-      e.conditionType === 'contains' || e.conditionType === 'not_contains'
+    const conditionType: 'always' | 'contains' | 'not_contains' | 'ai_condition' =
+      e.conditionType === 'contains' ||
+      e.conditionType === 'not_contains' ||
+      e.conditionType === 'ai_condition'
         ? e.conditionType
         : 'always';
     const item: {
       id: string;
       fromStepId: string;
       toStepId: string;
-      conditionType: 'always' | 'contains' | 'not_contains';
+      conditionType: 'always' | 'contains' | 'not_contains' | 'ai_condition';
       conditionValue: string;
       label?: string;
     } = {
@@ -650,7 +674,7 @@ function sanitizeWorkflowEdges(
       fromStepId: clamp(e.fromStepId, 64),
       toStepId: clamp(e.toStepId, 64),
       conditionType,
-      conditionValue: clamp(e.conditionValue || '', 120),
+      conditionValue: clamp(e.conditionValue || '', 200),
     };
     if (e.label && e.label.trim()) {
       item.label = clamp(e.label, 40);
@@ -673,6 +697,7 @@ export async function createWorkflow(
     description: clamp(input.description, LIMITS.WORKFLOW_DESC),
     steps: cleanSteps,
     ...(cleanEdges !== undefined ? { edges: cleanEdges } : {}),
+    ...(typeof input.pinned === 'boolean' ? { pinned: input.pinned } : {}),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
@@ -701,10 +726,25 @@ export async function updateWorkflow(
     description: clamp(input.description, LIMITS.WORKFLOW_DESC),
     steps: cleanSteps,
     ...(cleanEdges !== undefined ? { edges: cleanEdges } : {}),
+    ...(typeof input.pinned === 'boolean' ? { pinned: input.pinned } : {}),
     updatedAt: serverTimestamp(),
   };
   try {
     await updateDoc(doc(db, 'workflows', workflowId), updateData);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `workflows/${workflowId}`);
+  }
+}
+
+export async function toggleWorkflowPinned(
+  workflowId: string,
+  pinned: boolean
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'workflows', workflowId), {
+      pinned,
+      updatedAt: serverTimestamp(),
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `workflows/${workflowId}`);
   }

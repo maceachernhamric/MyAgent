@@ -40,6 +40,7 @@ import {
   deleteWorkflow,
   deleteWorkflowRun,
   ensureUserProfile,
+  getMillis,
   importStarterTemplates,
   listAgents,
   listAgentVersions,
@@ -52,6 +53,8 @@ import {
   listRuns,
   listWorkflowRuns,
   listWorkflows,
+  toggleAgentPinned,
+  toggleWorkflowPinned,
   updateAgent,
   updateConversationMeta,
   updateCustomTool,
@@ -59,6 +62,7 @@ import {
   updateKnowledge,
   updateWorkflow,
 } from './lib/firestoreService';
+import { makeEdgeId, makeStepId } from './lib/workflowGraph';
 import { consumeSsePost } from './lib/sse';
 import {
   buildAgentsExport,
@@ -125,6 +129,17 @@ const SECTION_TITLES: Record<NavSection, string> = {
 };
 
 const THEME_STORAGE_KEY = 'lingshu-theme';
+
+function sortPinnedFirst<
+  T extends { pinned?: boolean; updatedAt?: { toMillis?: () => number; seconds?: number } },
+>(items: T[]): T[] {
+  return [...items].sort((a, b) => {
+    const pa = a.pinned ? 1 : 0;
+    const pb = b.pinned ? 1 : 0;
+    if (pa !== pb) return pb - pa;
+    return getMillis(b.updatedAt) - getMillis(a.updatedAt);
+  });
+}
 
 function WorkspaceApp() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -436,9 +451,23 @@ function WorkspaceApp() {
       customToolIds: [...(agent.customToolIds || [])],
       knowledgeIds: [...agent.knowledgeIds],
       starterPrompts: [...agent.starterPrompts],
+      pinned: false,
     });
-    setAgents((prev) => [created, ...prev]);
-    showToast('已复制 Agent');
+    setAgents((prev) => sortPinnedFirst([created, ...prev]));
+    showToast('已克隆 Agent');
+  };
+
+  const handleTogglePinAgent = async (agent: AgentConfig) => {
+    const nextPinned = !agent.pinned;
+    try {
+      await toggleAgentPinned(agent.id, nextPinned);
+      setAgents((prev) =>
+        sortPinnedFirst(prev.map((a) => (a.id === agent.id ? { ...a, pinned: nextPinned } : a)))
+      );
+      showToast(nextPinned ? '已置顶 Agent' : '已取消置顶');
+    } catch {
+      showToast('更新置顶状态失败，请稍后重试。');
+    }
   };
 
   const handleDeleteAgent = async (agentId: string) => {
@@ -517,15 +546,70 @@ function WorkspaceApp() {
   const handleCreateWorkflow = async (input: WorkflowDraftInput) => {
     if (!user) throw new Error('未登录');
     const created = await createWorkflow(user.uid, input);
-    setWorkflows((prev) => [created, ...prev]);
+    setWorkflows((prev) => sortPinnedFirst([created, ...prev]));
     showToast('已创建协作工作流');
     return created;
   };
 
   const handleUpdateWorkflow = async (id: string, input: WorkflowDraftInput) => {
     await updateWorkflow(id, input);
-    setWorkflows((prev) => prev.map((w) => (w.id === id ? { ...w, ...input } : w)));
+    setWorkflows((prev) =>
+      sortPinnedFirst(prev.map((w) => (w.id === id ? { ...w, ...input } : w)))
+    );
     showToast('已更新协作工作流');
+  };
+
+  const handleDuplicateWorkflow = async (wf: WorkflowConfig) => {
+    if (!user) return;
+    try {
+      const idMap = new Map<string, string>();
+      const clonedSteps = wf.steps.map((s) => {
+        const nextId = makeStepId();
+        idMap.set(s.id, nextId);
+        return {
+          ...s,
+          id: nextId,
+        };
+      });
+      const clonedEdges = (wf.edges || [])
+        .map((e) => {
+          const fromStepId = idMap.get(e.fromStepId);
+          const toStepId = idMap.get(e.toStepId);
+          if (!fromStepId || !toStepId) return null;
+          return {
+            ...e,
+            id: makeEdgeId(),
+            fromStepId,
+            toStepId,
+          };
+        })
+        .filter((e): e is NonNullable<typeof e> => e !== null);
+
+      const created = await createWorkflow(user.uid, {
+        name: `${wf.name}（副本）`.slice(0, 80),
+        description: wf.description,
+        steps: clonedSteps,
+        edges: wf.edges !== undefined ? clonedEdges : undefined,
+        pinned: false,
+      });
+      setWorkflows((prev) => sortPinnedFirst([created, ...prev]));
+      showToast('已克隆工作流');
+    } catch {
+      showToast('克隆工作流失败，请稍后重试。');
+    }
+  };
+
+  const handleTogglePinWorkflow = async (wf: WorkflowConfig) => {
+    const nextPinned = !wf.pinned;
+    try {
+      await toggleWorkflowPinned(wf.id, nextPinned);
+      setWorkflows((prev) =>
+        sortPinnedFirst(prev.map((w) => (w.id === wf.id ? { ...w, pinned: nextPinned } : w)))
+      );
+      showToast(nextPinned ? '已置顶工作流' : '已取消置顶');
+    } catch {
+      showToast('更新置顶状态失败，请稍后重试。');
+    }
   };
 
   const handleDeleteWorkflow = async (id: string) => {
@@ -1360,6 +1444,7 @@ function WorkspaceApp() {
               onCreateNew={() => void openEditorForAgent(null)}
               onEdit={(agent) => void openEditorForAgent(agent)}
               onDuplicate={handleDuplicateAgent}
+              onTogglePin={(agent) => void handleTogglePinAgent(agent)}
               onDelete={handleDeleteAgent}
               onChat={handleOpenChatWithAgent}
               onImportTemplates={handleImportTemplates}
@@ -1379,6 +1464,8 @@ function WorkspaceApp() {
               onCreateWorkflow={handleCreateWorkflow}
               onUpdateWorkflow={handleUpdateWorkflow}
               onDeleteWorkflow={handleDeleteWorkflow}
+              onDuplicateWorkflow={handleDuplicateWorkflow}
+              onTogglePinWorkflow={handleTogglePinWorkflow}
               onSaveWorkflowRun={handleSaveWorkflowRun}
               onDeleteWorkflowRun={handleDeleteWorkflowRun}
               onRecordWorkflowRun={handleRecordWorkflowRun}

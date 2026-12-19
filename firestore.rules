@@ -73,7 +73,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'ownerId', 'name', 'description', 'category', 'avatarKey',
           'model', 'thinkingLevel', 'systemInstruction',
-          'enabledTools', 'customToolIds', 'knowledgeIds', 'starterPrompts',
+          'enabledTools', 'customToolIds', 'knowledgeIds', 'starterPrompts', 'pinned',
           'createdAt', 'updatedAt'
         ]) &&
         data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
@@ -88,6 +88,7 @@ service cloud.firestore {
         (!('customToolIds' in data) || isBoundedStringList(data.customToolIds, 10)) &&
         isBoundedStringList(data.knowledgeIds, 20) &&
         isBoundedStringList(data.starterPrompts, 6) &&
+        (!('pinned' in data) || data.pinned is bool) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -115,13 +116,14 @@ service cloud.firestore {
 
     function isValidWorkflow(data) {
       return data.keys().hasAll(['ownerId', 'name', 'description', 'steps', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerId', 'name', 'description', 'steps', 'edges', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'name', 'description', 'steps', 'edges', 'pinned', 'createdAt', 'updatedAt']) &&
         data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
         data.description is string && data.description.size() <= 300 &&
         data.steps is list && data.steps.size() >= 1 && data.steps.size() <= 8 &&
         data.steps[0] is map &&
         (!('edges' in data) || (data.edges is list && data.edges.size() <= 24 && (data.edges.size() == 0 || data.edges[0] is map))) &&
+        (!('pinned' in data) || data.pinned is bool) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -317,7 +319,7 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly([
           'name', 'description', 'category', 'avatarKey',
           'model', 'thinkingLevel', 'systemInstruction',
-          'enabledTools', 'customToolIds', 'knowledgeIds', 'starterPrompts', 'updatedAt'
+          'enabledTools', 'customToolIds', 'knowledgeIds', 'starterPrompts', 'pinned', 'updatedAt'
         ]);
       allow delete: if isVerified() && isValidId(agentId) && existing().ownerId == request.auth.uid;
 
@@ -363,7 +365,7 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'description', 'steps', 'edges', 'updatedAt'
+          'name', 'description', 'steps', 'edges', 'pinned', 'updatedAt'
         ]);
       allow delete: if isVerified() && isValidId(workflowId) && existing().ownerId == request.auth.uid;
     }

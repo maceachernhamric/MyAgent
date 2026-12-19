@@ -9,6 +9,8 @@ import {
   FileText,
   FlaskConical,
   Image as ImageIcon,
+  Loader2,
+  Mic,
   PanelRightClose,
   PanelRightOpen,
   Paperclip,
@@ -19,6 +21,8 @@ import {
   Settings2,
   Square,
   Trash2,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import {
@@ -153,6 +157,22 @@ export function PlaygroundView({
   const [evalError, setEvalError] = useState('');
   const [evalSavedHint, setEvalSavedHint] = useState(false);
 
+  // Voice input (MediaRecorder -> /api/audio/transcribe) state
+  const [recording, setRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [voiceSeconds, setVoiceSeconds] = useState(0);
+  const [voiceNotice, setVoiceNotice] = useState('');
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const voiceTimerRef = useRef<number | null>(null);
+
+  // Neural TTS read-aloud (/api/audio/tts) state
+  const [ttsLoadingMsgId, setTtsLoadingMsgId] = useState<string | null>(null);
+  const [ttsPlayingMsgId, setTtsPlayingMsgId] = useState<string | null>(null);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const ttsCacheRef = useRef<Map<string, string>>(new Map());
+
   const activeAgent = useMemo(
     () => agents.find((a) => a.id === activeAgentId) || agents[0] || null,
     [agents, activeAgentId]
@@ -197,6 +217,211 @@ export function PlaygroundView({
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, sending, streamingDraft?.content]);
+
+  const stopTtsPlayback = () => {
+    if (audioElRef.current) {
+      audioElRef.current.pause();
+      audioElRef.current.currentTime = 0;
+      audioElRef.current = null;
+    }
+    setTtsPlayingMsgId(null);
+  };
+
+  useEffect(() => {
+    stopTtsPlayback();
+  }, [activeConversationId]);
+
+  useEffect(() => {
+    return () => {
+      if (voiceTimerRef.current !== null) {
+        window.clearInterval(voiceTimerRef.current);
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+      mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+      if (audioElRef.current) {
+        audioElRef.current.pause();
+        audioElRef.current = null;
+      }
+    };
+  }, []);
+
+  const stopRecordingTracks = () => {
+    if (voiceTimerRef.current !== null) {
+      window.clearInterval(voiceTimerRef.current);
+      voiceTimerRef.current = null;
+    }
+    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+    mediaStreamRef.current = null;
+  };
+
+  const transcribeRecordedBlob = async (blob: Blob, mimeType: string) => {
+    if (blob.size === 0) {
+      setVoiceNotice('未录制到有效音频，请重试。');
+      return;
+    }
+    setTranscribing(true);
+    setVoiceNotice('');
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.onerror = () => reject(new Error('读取录音数据失败'));
+        reader.readAsDataURL(blob);
+      });
+      const commaIdx = dataUrl.indexOf(',');
+      const dataBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+      if (!dataBase64) throw new Error('音频编码失败');
+
+      const res = await fetch('/api/audio/transcribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dataBase64, mimeType }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { text?: string; error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || '语音识别失败');
+      }
+      const text = (data.text || '').trim();
+      if (!text) {
+        setVoiceNotice('未识别到清晰语音内容，请靠近麦克风重试。');
+        return;
+      }
+      setInput((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
+    } catch (err) {
+      setVoiceNotice(err instanceof Error ? err.message : '语音识别失败，请稍后重试。');
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const handleToggleVoiceInput = async () => {
+    if (transcribing) return;
+    if (recording) {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+      setRecording(false);
+      stopRecordingTracks();
+      return;
+    }
+
+    setVoiceNotice('');
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setVoiceNotice('当前浏览器环境不支持麦克风录音。');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      const preferredMime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find(
+        (m) => MediaRecorder.isTypeSupported(m)
+      );
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+      const effectiveMime = (recorder.mimeType || preferredMime || 'audio/webm').split(';')[0];
+
+      audioChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+      recorder.onstop = () => {
+        const blob = new Blob(audioChunksRef.current, { type: effectiveMime });
+        audioChunksRef.current = [];
+        stopRecordingTracks();
+        setRecording(false);
+        setVoiceSeconds(0);
+        void transcribeRecordedBlob(blob, effectiveMime);
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setRecording(true);
+      setVoiceSeconds(0);
+      voiceTimerRef.current = window.setInterval(() => {
+        setVoiceSeconds((prev) => {
+          if (prev >= 59) {
+            if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+              mediaRecorderRef.current.stop();
+            }
+            return 60;
+          }
+          return prev + 1;
+        });
+      }, 1000);
+    } catch (err) {
+      stopRecordingTracks();
+      const msg =
+        err instanceof Error && err.name === 'NotAllowedError'
+          ? '未获得麦克风权限，请在浏览器地址栏允许访问麦克风。'
+          : '无法启动麦克风录音，请检查设备权限。';
+      setVoiceNotice(msg);
+    }
+  };
+
+  const handleToggleTts = async (msgId: string, content: string) => {
+    if (ttsPlayingMsgId === msgId) {
+      stopTtsPlayback();
+      return;
+    }
+    stopTtsPlayback();
+    setVoiceNotice('');
+
+    const cachedSrc = ttsCacheRef.current.get(msgId);
+    const playAudioSrc = async (src: string) => {
+      const audio = new Audio(src);
+      audioElRef.current = audio;
+      audio.onended = () => {
+        setTtsPlayingMsgId((prev) => (prev === msgId ? null : prev));
+        audioElRef.current = null;
+      };
+      audio.onerror = () => {
+        setTtsPlayingMsgId(null);
+        setVoiceNotice('音频播放失败，请重试。');
+        audioElRef.current = null;
+      };
+      setTtsPlayingMsgId(msgId);
+      await audio.play();
+    };
+
+    if (cachedSrc) {
+      try {
+        await playAudioSrc(cachedSrc);
+      } catch {
+        setTtsPlayingMsgId(null);
+      }
+      return;
+    }
+
+    setTtsLoadingMsgId(msgId);
+    try {
+      const res = await fetch('/api/audio/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: content, voice: 'Kore' }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        audioBase64?: string;
+        mimeType?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.audioBase64) {
+        throw new Error(data.error || '语音合成失败');
+      }
+      const src = `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`;
+      ttsCacheRef.current.set(msgId, src);
+      await playAudioSrc(src);
+    } catch (err) {
+      setVoiceNotice(err instanceof Error ? err.message : '语音合成失败，请稍后重试。');
+    } finally {
+      setTtsLoadingMsgId((prev) => (prev === msgId ? null : prev));
+    }
+  };
 
   const handleCopy = async (id: string, text: string) => {
     try {
@@ -838,6 +1063,37 @@ export function PlaygroundView({
                       <div className="flex items-center gap-3 shrink-0 flex-wrap justify-end">
                         <button
                           type="button"
+                          disabled={ttsLoadingMsgId === msg.id}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleToggleTts(msg.id, msg.content);
+                          }}
+                          title={ttsPlayingMsgId === msg.id ? '停止朗读' : '语音朗读回复'}
+                          className={`inline-flex items-center gap-1 text-xs whitespace-nowrap transition-colors ${
+                            ttsPlayingMsgId === msg.id
+                              ? 'text-blue-700 dark:text-blue-400 font-medium'
+                              : 'text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400'
+                          }`}
+                        >
+                          {ttsLoadingMsgId === msg.id ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span className="hidden sm:inline">合成中</span>
+                            </>
+                          ) : ttsPlayingMsgId === msg.id ? (
+                            <>
+                              <VolumeX className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">停止朗读</span>
+                            </>
+                          ) : (
+                            <>
+                              <Volume2 className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">朗读</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             openConvertToEvalModal(msgIndex);
@@ -1155,6 +1411,20 @@ export function PlaygroundView({
               </div>
             )}
 
+            {voiceNotice && (
+              <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg">
+                <span>{voiceNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setVoiceNotice('')}
+                  className="text-amber-600 hover:text-amber-800 dark:hover:text-amber-200 shrink-0"
+                  aria-label="关闭语音提示"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             <div className="flex items-end gap-2.5">
               <input
                 ref={fileInputRef}
@@ -1173,6 +1443,29 @@ export function PlaygroundView({
                 className="inline-flex items-center justify-center w-11 h-11 text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 transition-colors shrink-0"
               >
                 <Paperclip className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                disabled={sending || transcribing}
+                onClick={() => void handleToggleVoiceInput()}
+                title={recording ? '停止录音并转写' : transcribing ? '正在识别语音...' : '语音输入提问'}
+                aria-label={recording ? '停止录音' : '语音输入'}
+                className={`inline-flex items-center justify-center gap-1 h-11 px-3 border rounded-xl transition-colors shrink-0 ${
+                  recording
+                    ? 'text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/60 border-red-300 dark:border-red-800 animate-pulse'
+                    : 'text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50'
+                }`}
+              >
+                {transcribing ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : recording ? (
+                  <>
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                    <span className="text-xs font-mono tabular-nums">{voiceSeconds}s</span>
+                  </>
+                ) : (
+                  <Mic className="w-4 h-4" />
+                )}
               </button>
               <textarea
                 rows={2}
@@ -1209,7 +1502,7 @@ export function PlaygroundView({
               )}
             </div>
             <p className="text-[11px] text-slate-400 dark:text-slate-500">
-              支持 PNG/JPEG/WebP（≤4 MB）、PDF（≤5 MB）、TXT/MD/JSON/CSV（≤2 MB），单条最多 3 个；云端仅保存附件元信息。
+              支持语音转写提问、回复语音朗读，以及 PNG/JPEG/WebP（≤4 MB）、PDF（≤5 MB）、TXT/MD/JSON/CSV（≤2 MB），单条最多 3 个附件。
             </p>
           </div>
         </form>

@@ -348,15 +348,17 @@ export function parseWorkflowsImport(
         ) {
           return;
         }
-        const condRaw = asString(e.conditionType, 20);
+        const condRaw = asString(e.conditionType, 24);
         const conditionType: WorkflowEdgeConditionType =
-          condRaw === 'contains' || condRaw === 'not_contains' ? condRaw : 'always';
+          condRaw === 'contains' || condRaw === 'not_contains' || condRaw === 'ai_condition'
+            ? condRaw
+            : 'always';
         importedEdges!.push({
           id: makeImportId('edge', eIdx),
           fromStepId: steps[fromIdx].id,
           toStepId: steps[toIdx].id,
           conditionType,
-          conditionValue: asString(e.conditionValue, 120),
+          conditionValue: asString(e.conditionValue, 200),
           ...(typeof e.label === 'string' && e.label.trim()
             ? { label: asString(e.label, 40) }
             : {}),

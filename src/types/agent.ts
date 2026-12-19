@@ -55,6 +55,7 @@ export interface AgentConfig {
   customToolIds?: string[];
   knowledgeIds: string[];
   starterPrompts: string[];
+  pinned?: boolean;
   createdAt?: TimestampLike;
   updatedAt?: TimestampLike;
 }
@@ -73,7 +74,7 @@ export interface AgentVersion {
   createdAt?: TimestampLike;
 }
 
-export type WorkflowEdgeConditionType = 'always' | 'contains' | 'not_contains';
+export type WorkflowEdgeConditionType = 'always' | 'contains' | 'not_contains' | 'ai_condition';
 
 export interface WorkflowEdge {
   id: string;
@@ -100,6 +101,7 @@ export interface WorkflowConfig {
   description: string;
   steps: WorkflowStep[];
   edges?: WorkflowEdge[];
+  pinned?: boolean;
   createdAt?: TimestampLike;
   updatedAt?: TimestampLike;
 }
@@ -109,6 +111,7 @@ export interface WorkflowDraftInput {
   description: string;
   steps: WorkflowStep[];
   edges?: WorkflowEdge[];
+  pinned?: boolean;
 }
 
 export interface KnowledgeDoc {
@@ -210,6 +213,7 @@ export interface AgentDraftInput {
   customToolIds?: string[];
   knowledgeIds: string[];
   starterPrompts: string[];
+  pinned?: boolean;
 }
 
 export interface EvalCase {

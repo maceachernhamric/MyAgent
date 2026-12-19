@@ -83,7 +83,9 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
     const avgLatency =
       total > 0 ? Math.round(runs.reduce((sum, r) => sum + (r.latencyMs || 0), 0) / total) : 0;
     const totalTools = runs.reduce((sum, r) => sum + (r.toolCallCount || 0), 0);
-    return { total, successCount, successRate, avgLatency, totalTools };
+    const citationHits = runs.filter((r) => (r.citationCount || 0) > 0).length;
+    const citationHitRate = total > 0 ? Math.round((citationHits / total) * 1000) / 10 : 0;
+    return { total, successCount, successRate, avgLatency, totalTools, citationHits, citationHitRate };
   }, [runs]);
 
   const latencySeries = useMemo(() => {
@@ -118,6 +120,48 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
           rate: sum > 0 ? Math.round((item.success / sum) * 100) : 0,
         };
       });
+  }, [runs]);
+
+  const toolDistribution = useMemo(() => {
+    const counts = new Map<string, number>();
+    let totalMentions = 0;
+    for (const run of runs) {
+      for (const toolId of run.toolsUsed || []) {
+        const label = TOOL_NAME_MAP[toolId] || toolId;
+        counts.set(label, (counts.get(label) || 0) + 1);
+        totalMentions += 1;
+      }
+    }
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({
+        name: name.length > 14 ? `${name.slice(0, 14)}…` : name,
+        fullName: name,
+        count,
+        share: totalMentions > 0 ? Math.round((count / totalMentions) * 100) : 0,
+      }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 8);
+  }, [runs]);
+
+  const citationByAgent = useMemo(() => {
+    const map = new Map<string, { fullName: string; total: number; hits: number }>();
+    for (const run of runs) {
+      const key = run.agentName || '未命名';
+      const entry = map.get(key) || { fullName: key, total: 0, hits: 0 };
+      entry.total += 1;
+      if ((run.citationCount || 0) > 0) entry.hits += 1;
+      map.set(key, entry);
+    }
+    return Array.from(map.values())
+      .sort((a, b) => b.total - a.total)
+      .slice(0, 6)
+      .map((item) => ({
+        name: item.fullName.length > 10 ? `${item.fullName.slice(0, 10)}…` : item.fullName,
+        fullName: item.fullName,
+        total: item.total,
+        hits: item.hits,
+        hitRate: item.total > 0 ? Math.round((item.hits / item.total) * 100) : 0,
+      }));
   }, [runs]);
 
   return (
@@ -273,6 +317,140 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
                   />
                   <Bar dataKey="success" stackId="runs" fill="#059669" radius={[0, 0, 0, 0]} maxBarSize={36} />
                   <Bar dataKey="error" stackId="runs" fill="#dc2626" radius={[4, 4, 0, 0]} maxBarSize={36} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+
+          {/* Tool Call Distribution Horizontal BarChart */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  工具调用分布
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                  统计历史运行中命中的内置与自定义工具（Top 8）
+                </p>
+              </div>
+              <span className="text-xs font-mono text-indigo-700 dark:text-indigo-400 tabular-nums">
+                累计 {stats.totalTools} 次
+              </span>
+            </div>
+            {toolDistribution.length === 0 ? (
+              <div className="h-52 flex items-center justify-center text-xs text-slate-400 dark:text-slate-500">
+                暂无工具调用数据，运行启用工具的 Agent 后将自动汇总。
+              </div>
+            ) : (
+              <div className="h-52 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart
+                    data={toolDistribution}
+                    layout="vertical"
+                    margin={{ top: 4, right: 18, left: 6, bottom: 0 }}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" stroke={chartGridColor} horizontal={false} />
+                    <XAxis
+                      type="number"
+                      allowDecimals={false}
+                      tick={{ fontSize: 11, fill: chartTickColor }}
+                      axisLine={{ stroke: chartGridColor }}
+                      tickLine={false}
+                    />
+                    <YAxis
+                      type="category"
+                      dataKey="name"
+                      width={96}
+                      tick={{ fontSize: 11, fill: chartTickColor }}
+                      axisLine={false}
+                      tickLine={false}
+                    />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: tooltipBg,
+                        border: tooltipBorder,
+                        borderRadius: '8px',
+                        color: '#f8fafc',
+                        fontSize: '12px',
+                      }}
+                      itemStyle={{ color: '#a5b4fc' }}
+                      formatter={(val, _name, item) => {
+                        const share = (item?.payload as { share?: number } | undefined)?.share ?? 0;
+                        return [`${val} 次（${share}%）`, '命中'];
+                      }}
+                      labelFormatter={(_, payload) => {
+                        const row = payload?.[0]?.payload as { fullName?: string } | undefined;
+                        return row?.fullName || '';
+                      }}
+                    />
+                    <Bar
+                      dataKey="count"
+                      fill={isDark ? '#818cf8' : '#4f46e5'}
+                      radius={[0, 4, 4, 0]}
+                      maxBarSize={24}
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            )}
+          </div>
+
+          {/* Knowledge / Source Citation Hit Rate by Agent */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  知识库 / 来源引用命中率
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                  按 Agent 统计含引用依据（引用数 &gt; 0）的占比
+                </p>
+              </div>
+              <span className="text-xs font-mono text-amber-700 dark:text-amber-400 tabular-nums">
+                总命中 {stats.citationHitRate}% ({stats.citationHits}/{stats.total})
+              </span>
+            </div>
+            <div className="h-52 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={citationByAgent} margin={{ top: 6, right: 12, left: -12, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke={chartGridColor} vertical={false} />
+                  <XAxis
+                    dataKey="name"
+                    tick={{ fontSize: 11, fill: chartTickColor }}
+                    axisLine={{ stroke: chartGridColor }}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    domain={[0, 100]}
+                    tick={{ fontSize: 11, fill: chartTickColor }}
+                    axisLine={false}
+                    tickLine={false}
+                    unit="%"
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: tooltipBg,
+                      border: tooltipBorder,
+                      borderRadius: '8px',
+                      color: '#f8fafc',
+                      fontSize: '12px',
+                    }}
+                    itemStyle={{ color: '#fcd34d' }}
+                    formatter={(val, _name, item) => {
+                      const row = item?.payload as { hits?: number; total?: number } | undefined;
+                      return [`${val}% (${row?.hits ?? 0}/${row?.total ?? 0})`, '引用命中率'];
+                    }}
+                    labelFormatter={(_, payload) => {
+                      const row = payload?.[0]?.payload as { fullName?: string } | undefined;
+                      return row?.fullName || '';
+                    }}
+                  />
+                  <Bar
+                    dataKey="hitRate"
+                    fill={isDark ? '#f59e0b' : '#d97706'}
+                    radius={[4, 4, 0, 0]}
+                    maxBarSize={36}
+                  />
                 </BarChart>
               </ResponsiveContainer>
             </div>

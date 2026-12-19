@@ -5,6 +5,8 @@ import {
   FileJson,
   MessageSquare,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
   Search,
   Trash2,
@@ -21,6 +23,7 @@ interface AgentsViewProps {
   onCreateNew: () => void;
   onEdit: (agent: AgentConfig) => void;
   onDuplicate: (agent: AgentConfig) => void;
+  onTogglePin: (agent: AgentConfig) => void;
   onDelete: (agentId: string) => void;
   onChat: (agent: AgentConfig) => void;
   onImportTemplates: () => void;
@@ -45,6 +48,7 @@ export function AgentsView({
   onCreateNew,
   onEdit,
   onDuplicate,
+  onTogglePin,
   onDelete,
   onChat,
   onImportTemplates,
@@ -229,14 +233,26 @@ export function AgentsView({
           {filtered.map((agent) => (
             <article
               key={agent.id}
-              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col hover:border-slate-300 dark:hover:border-slate-700 transition-colors"
+              className={`bg-white dark:bg-slate-900 border rounded-xl p-5 flex flex-col transition-colors ${
+                agent.pinned
+                  ? 'border-amber-300/80 dark:border-amber-700/70 hover:border-amber-400 dark:hover:border-amber-600'
+                  : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+              }`}
             >
               <div className="flex items-start gap-3.5">
                 <AgentAvatar name={agent.name} avatarKey={agent.avatarKey} size="md" />
                 <div className="min-w-0 flex-1">
-                  <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 truncate">
-                    {agent.name}
-                  </h3>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    {agent.pinned && (
+                      <Pin
+                        className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0"
+                        aria-label="已置顶"
+                      />
+                    )}
+                    <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {agent.name}
+                    </h3>
+                  </div>
                   <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 truncate">
                     {CATEGORY_LABELS[agent.category] || '自定义'}
                     <span className="mx-1.5" aria-hidden="true">·</span>
@@ -300,6 +316,23 @@ export function AgentsView({
                     <>
                       <button
                         type="button"
+                        onClick={() => onTogglePin(agent)}
+                        title={agent.pinned ? '取消置顶' : '置顶 Agent'}
+                        aria-label={agent.pinned ? `取消置顶 ${agent.name}` : `置顶 ${agent.name}`}
+                        className={`p-1.5 rounded-md transition-colors ${
+                          agent.pinned
+                            ? 'text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-100 dark:hover:bg-amber-900/50'
+                            : 'text-slate-500 dark:text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {agent.pinned ? (
+                          <PinOff className="w-4 h-4" />
+                        ) : (
+                          <Pin className="w-4 h-4" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => onEdit(agent)}
                         title="编辑 Agent"
                         aria-label={`编辑 ${agent.name}`}
@@ -310,8 +343,8 @@ export function AgentsView({
                       <button
                         type="button"
                         onClick={() => onDuplicate(agent)}
-                        title="复制 Agent"
-                        aria-label={`复制 ${agent.name}`}
+                        title="克隆 Agent"
+                        aria-label={`克隆 ${agent.name}`}
                         className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors"
                       >
                         <Copy className="w-4 h-4" />

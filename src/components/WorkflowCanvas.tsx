@@ -13,6 +13,7 @@ import {
   RotateCcw,
   Save,
   SkipForward,
+  Sparkles,
   Trash2,
   X,
   XCircle,
@@ -45,12 +46,19 @@ export interface CanvasStepRuntime {
   parallelCount?: number;
 }
 
+export interface CanvasEdgeRuntime {
+  status: 'matched' | 'skipped';
+  aiJudged?: boolean;
+  confidence?: number;
+  reason?: string;
+}
+
 interface WorkflowCanvasProps {
   agents: AgentConfig[];
   steps: WorkflowStep[];
   edges: WorkflowEdge[];
   stepStates: CanvasStepRuntime[];
-  edgeRuntimeStatus: Record<string, 'matched' | 'skipped'>;
+  edgeRuntimeMeta: Record<string, CanvasEdgeRuntime>;
   running: boolean;
   dirty: boolean;
   saving: boolean;
@@ -122,7 +130,7 @@ export function WorkflowCanvas({
   steps,
   edges,
   stepStates,
-  edgeRuntimeStatus,
+  edgeRuntimeMeta,
   running,
   dirty,
   saving,
@@ -438,6 +446,92 @@ export function WorkflowCanvas({
     setCanvasNotice('已生成 4 节点并行菱形模板，点击「保存拓扑」即可生效。');
   };
 
+  const handleApplyAiRoutingTemplate = () => {
+    if (agents.length === 0) return;
+    const a0 = agents[0]?.id || '';
+    const a1 = agents[1]?.id || a0;
+    const a2 = agents[2]?.id || a1;
+    const a3 = agents[3]?.id || a0;
+
+    const sTriage = makeStepId();
+    const sRisk = makeStepId();
+    const sFast = makeStepId();
+    const sFinal = makeStepId();
+
+    const templateSteps: WorkflowStep[] = [
+      {
+        id: sTriage,
+        agentId: a0,
+        label: '需求初审与风险评估',
+        instructionTemplate:
+          '请分析以下任务的需求复杂度、合规/安全风险等级及关键前置条件：\n\n{{input}}\n\n请在结尾明确说明该需求是否属于高风险或需深度审查的事项。',
+      },
+      {
+        id: sRisk,
+        agentId: a1,
+        label: '深度风控与审查方案',
+        instructionTemplate:
+          '原始任务：\n{{input}}\n\n初审结论：\n{{prev}}\n\n该事项被 AI 路由判定为存在风险或高复杂度，请给出详细的风险缓解方案与验收清单。',
+      },
+      {
+        id: sFast,
+        agentId: a2,
+        label: '常规快速执行方案',
+        instructionTemplate:
+          '原始任务：\n{{input}}\n\n初审结论：\n{{prev}}\n\n该事项风险可控，请直接输出精简可落地的执行步骤与排期建议。',
+      },
+      {
+        id: sFinal,
+        agentId: a3,
+        label: '汇总决策结论',
+        instructionTemplate:
+          '原始任务：\n{{input}}\n\n上游处理输出：\n{{prev}}\n\n请整理最终交付摘要与下一步行动项。',
+      },
+    ];
+
+    const templateEdges: WorkflowEdge[] = [
+      {
+        id: makeEdgeId(),
+        fromStepId: sTriage,
+        toStepId: sRisk,
+        conditionType: 'ai_condition',
+        conditionValue: '上游输出认为该任务存在较高风险、安全合规问题或需要深度审查',
+        label: 'AI: 高风险分支',
+      },
+      {
+        id: makeEdgeId(),
+        fromStepId: sTriage,
+        toStepId: sFast,
+        conditionType: 'ai_condition',
+        conditionValue: '上游输出认为该任务风险较低、常规可控且可直接推进',
+        label: 'AI: 快速通道',
+      },
+      {
+        id: makeEdgeId(),
+        fromStepId: sRisk,
+        toStepId: sFinal,
+        conditionType: 'always',
+        conditionValue: '',
+      },
+      {
+        id: makeEdgeId(),
+        fromStepId: sFast,
+        toStepId: sFinal,
+        conditionType: 'always',
+        conditionValue: '',
+      },
+    ];
+
+    const laidOut = autoLayoutWorkflow(templateSteps, templateEdges);
+    onChangeGraph(laidOut, templateEdges);
+    setSelectedNodeId(null);
+    setSelectedEdgeId(templateEdges[0].id);
+    setInspectorOpen(true);
+    setPan({ x: 16, y: 16 });
+    setZoom(0.84);
+    setCanvasNotice('已生成 AI 语义路由模板，点击「保存拓扑」即可运行智能分流。');
+  };
+
   const handleUpdateNode = (stepId: string, patch: Partial<WorkflowStep>) => {
     onChangeGraph(
       steps.map((s) => (s.id === stepId ? { ...s, ...patch } : s)),
@@ -511,7 +605,16 @@ export function WorkflowCanvas({
             className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-900 rounded-md hover:bg-blue-100 dark:hover:bg-blue-900/60 disabled:opacity-45 whitespace-nowrap"
           >
             <GitBranch className="w-3.5 h-3.5" />
-            <span>并行分支模板</span>
+            <span>并行模板</span>
+          </button>
+          <button
+            type="button"
+            disabled={running}
+            onClick={handleApplyAiRoutingTemplate}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/60 border border-violet-200 dark:border-violet-900 rounded-md hover:bg-violet-100 dark:hover:bg-violet-900/60 disabled:opacity-45 whitespace-nowrap"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>AI 路由模板</span>
           </button>
 
           <span
@@ -700,6 +803,16 @@ export function WorkflowCanvas({
                   <path d="M 0 1 L 9 5 L 0 9 z" className="fill-amber-500 dark:fill-amber-400" />
                 </marker>
                 <marker
+                  id="arrow-ai"
+                  markerWidth="10"
+                  markerHeight="10"
+                  refX="8"
+                  refY="5"
+                  orient="auto"
+                >
+                  <path d="M 0 1 L 9 5 L 0 9 z" className="fill-violet-500 dark:fill-violet-400" />
+                </marker>
+                <marker
                   id="arrow-skipped"
                   markerWidth="10"
                   markerHeight="10"
@@ -723,7 +836,8 @@ export function WorkflowCanvas({
                 const { path } = getBezierGeometry(x1, y1, x2, y2);
 
                 const isSelected = selectedEdgeId === edge.id;
-                const runStatus = edgeRuntimeStatus[edge.id];
+                const runStatus = edgeRuntimeMeta[edge.id]?.status;
+                const isAi = edge.conditionType === 'ai_condition';
                 const isConditional = edge.conditionType !== 'always';
                 const fromRuntime = runtimeByStepId.get(edge.fromStepId);
 
@@ -744,6 +858,10 @@ export function WorkflowCanvas({
                   strokeClass = 'stroke-slate-300 dark:stroke-slate-700';
                   markerUrl = 'url(#arrow-skipped)';
                   strokeDash = '6 5';
+                } else if (isAi) {
+                  strokeClass = 'stroke-violet-500 dark:stroke-violet-400';
+                  markerUrl = 'url(#arrow-ai)';
+                  strokeDash = '7 4';
                 } else if (isConditional) {
                   strokeClass = 'stroke-amber-500 dark:stroke-amber-400';
                   markerUrl = 'url(#arrow-conditional)';
@@ -807,7 +925,13 @@ export function WorkflowCanvas({
 
               const label = formatEdgeConditionLabel(edge);
               const isSelected = selectedEdgeId === edge.id;
-              const runStatus = edgeRuntimeStatus[edge.id];
+              const isAi = edge.conditionType === 'ai_condition';
+              const meta = edgeRuntimeMeta[edge.id];
+              const runStatus = meta?.status;
+              const confSuffix =
+                meta?.aiJudged && typeof meta.confidence === 'number'
+                  ? ` · ${meta.confidence}%`
+                  : '';
 
               return (
                 <button
@@ -823,20 +947,23 @@ export function WorkflowCanvas({
                     left: `${midX}px`,
                     top: `${midY}px`,
                   }}
-                  title="点击配置分支条件或删除连线"
-                  className={`absolute -translate-x-1/2 -translate-y-1/2 z-10 px-2 py-0.5 text-[10px] font-medium rounded-full border transition-all whitespace-nowrap cursor-pointer ${
+                  title={meta?.reason || '点击配置分支条件或删除连线'}
+                  className={`absolute -translate-x-1/2 -translate-y-1/2 z-10 inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium rounded-full border transition-all whitespace-nowrap cursor-pointer ${
                     isSelected
                       ? 'bg-blue-700 text-white border-blue-700 shadow-xs'
                       : runStatus === 'matched'
                         ? 'bg-emerald-50 dark:bg-emerald-950/90 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
                         : runStatus === 'skipped'
                           ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500 border-slate-200 dark:border-slate-700 line-through'
-                          : label
-                            ? 'bg-amber-50 dark:bg-amber-950/90 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700 hover:border-amber-500'
-                            : 'bg-white/90 dark:bg-slate-900/90 text-slate-400 dark:text-slate-500 border-slate-200 dark:border-slate-700 hover:text-blue-700 dark:hover:text-blue-400 hover:border-blue-300'
+                          : isAi
+                            ? 'bg-violet-50 dark:bg-violet-950/90 text-violet-700 dark:text-violet-300 border-violet-300 dark:border-violet-700 hover:border-violet-500'
+                            : label
+                              ? 'bg-amber-50 dark:bg-amber-950/90 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700 hover:border-amber-500'
+                              : 'bg-white/90 dark:bg-slate-900/90 text-slate-400 dark:text-slate-500 border-slate-200 dark:border-slate-700 hover:text-blue-700 dark:hover:text-blue-400 hover:border-blue-300'
                   }`}
                 >
-                  {label || '+ 条件'}
+                  {isAi && <Sparkles className="w-2.5 h-2.5 shrink-0" />}
+                  <span>{(label || '+ 条件') + confSuffix}</span>
                 </button>
               );
             })}
@@ -1212,16 +1339,19 @@ export function WorkflowCanvas({
                       <span className="text-slate-400">→</span>{' '}
                       {stepById.get(selectedEdge.toStepId)?.label || '下游节点'}
                     </div>
-                    {edgeRuntimeStatus[selectedEdge.id] && (
+                    {edgeRuntimeMeta[selectedEdge.id] && (
                       <div
                         className={`text-[11px] font-medium pt-0.5 ${
-                          edgeRuntimeStatus[selectedEdge.id] === 'matched'
+                          edgeRuntimeMeta[selectedEdge.id].status === 'matched'
                             ? 'text-emerald-700 dark:text-emerald-400'
                             : 'text-slate-500 dark:text-slate-400'
                         }`}
                       >
                         上次执行状态：
-                        {edgeRuntimeStatus[selectedEdge.id] === 'matched' ? '条件命中并触发' : '条件未命中（已跳过）'}
+                        {edgeRuntimeMeta[selectedEdge.id].reason ||
+                          (edgeRuntimeMeta[selectedEdge.id].status === 'matched'
+                            ? '条件命中并触发'
+                            : '条件未命中（已跳过）')}
                       </div>
                     )}
                   </div>
@@ -1241,19 +1371,67 @@ export function WorkflowCanvas({
                       className="w-full px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                     >
                       <option value="always">始终流转（默认并行/串行）</option>
+                      <option value="ai_condition">AI 语义判断（自然语言条件）</option>
                       <option value="contains">上游输出包含关键词</option>
                       <option value="not_contains">上游输出不包含关键词</option>
                     </select>
                   </div>
 
-                  {selectedEdge.conditionType !== 'always' && (
+                  {selectedEdge.conditionType === 'ai_condition' && (
+                    <div className="space-y-2">
+                      <label className="flex items-center gap-1 font-medium text-violet-700 dark:text-violet-300">
+                        <Sparkles className="w-3 h-3" />
+                        <span>自然语言判断标准</span>
+                      </label>
+                      <textarea
+                        rows={3}
+                        maxLength={200}
+                        disabled={running}
+                        value={selectedEdge.conditionValue}
+                        onChange={(e) =>
+                          handleUpdateEdge(selectedEdge.id, {
+                            conditionValue: e.target.value,
+                          })
+                        }
+                        placeholder="例如：当上游分析认为存在高安全风险、合规隐患或建议人工复核时触发"
+                        className="w-full px-2.5 py-2 text-[11px] leading-relaxed border border-violet-200 dark:border-violet-800 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 resize-y"
+                      />
+                      <div className="flex flex-wrap gap-1">
+                        {[
+                          '上游输出认为存在较高风险',
+                          '需要补充数据或人工复核',
+                          '结论积极且可直接执行',
+                        ].map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            disabled={running}
+                            onClick={() =>
+                              handleUpdateEdge(selectedEdge.id, {
+                                conditionValue: preset,
+                              })
+                            }
+                            className="px-1.5 py-0.5 text-[10px] rounded bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border border-violet-200 dark:border-violet-800 hover:bg-violet-100 dark:hover:bg-violet-900/50"
+                          >
+                            {preset}
+                          </button>
+                        ))}
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        运行时将由 Gemini Decisions API 对上游输出做校准语义判断，并返回命中置信度。
+                      </p>
+                    </div>
+                  )}
+
+                  {(selectedEdge.conditionType === 'contains' ||
+                    selectedEdge.conditionType === 'not_contains') && (
                     <div>
                       <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
                         匹配关键词（支持逗号或 | 分隔，任一命中即可）
                       </label>
                       <input
                         type="text"
-                        maxLength={120}
+                        maxLength={200}
                         disabled={running}
                         value={selectedEdge.conditionValue}
                         onChange={(e) =>
@@ -1320,6 +1498,10 @@ export function WorkflowCanvas({
                     <div className="flex items-center gap-2">
                       <span className="w-6 h-0.5 bg-slate-400 dark:bg-slate-500 rounded" />
                       <span>常规串行 / 并行连线</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="w-6 h-0.5 border-t-2 border-dashed border-violet-500" />
+                      <span>AI 语义判断智能路由</span>
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="w-6 h-0.5 border-t-2 border-dashed border-amber-500" />

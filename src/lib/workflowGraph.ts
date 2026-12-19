@@ -38,7 +38,9 @@ export function deriveWorkflowEdges(
       if (seen.has(pairKey)) continue;
       seen.add(pairKey);
       const conditionType: WorkflowEdgeConditionType =
-        e.conditionType === 'contains' || e.conditionType === 'not_contains'
+        e.conditionType === 'contains' ||
+        e.conditionType === 'not_contains' ||
+        e.conditionType === 'ai_condition'
           ? e.conditionType
           : 'always';
       cleaned.push({
@@ -46,7 +48,7 @@ export function deriveWorkflowEdges(
         fromStepId: e.fromStepId,
         toStepId: e.toStepId,
         conditionType,
-        conditionValue: String(e.conditionValue || '').trim().slice(0, 120),
+        conditionValue: String(e.conditionValue || '').trim().slice(0, 200),
         ...(e.label ? { label: String(e.label).trim().slice(0, 40) } : {}),
       });
     }
@@ -269,6 +271,9 @@ export function formatEdgeConditionLabel(edge: WorkflowEdge): string {
   if (edge.conditionType === 'not_contains') {
     return val ? `不含: ${val.slice(0, 18)}` : '不含关键词';
   }
+  if (edge.conditionType === 'ai_condition') {
+    return val ? `AI: ${val.slice(0, 18)}` : 'AI 智能判断';
+  }
   return '';
 }
 
@@ -284,6 +289,7 @@ export function getTopologySummary(
 } {
   const dag = validateDag(steps, edges);
   const conditionalCount = edges.filter((e) => e.conditionType !== 'always').length;
+  const aiConditionalCount = edges.filter((e) => e.conditionType === 'ai_condition').length;
   if (!dag.valid) {
     return {
       modeLabel: '存在闭环错误',
@@ -295,8 +301,10 @@ export function getTopologySummary(
   }
   const maxParallel = dag.layers.reduce((m, l) => Math.max(m, l.length), 0);
   let modeLabel = '串行流水线';
-  if (maxParallel > 1 && conditionalCount > 0) modeLabel = '并行 + 条件分支';
+  if (maxParallel > 1 && aiConditionalCount > 0) modeLabel = '并行 + AI 智能路由';
+  else if (maxParallel > 1 && conditionalCount > 0) modeLabel = '并行 + 条件分支';
   else if (maxParallel > 1) modeLabel = `并行拓扑（峰值 ×${maxParallel}）`;
+  else if (aiConditionalCount > 0) modeLabel = 'AI 智能路由流程';
   else if (conditionalCount > 0) modeLabel = '条件分支流程';
 
   return {
