@@ -899,7 +899,64 @@ interface AgentExecutionParams {
   knowledgeDocs?: unknown;
   history?: unknown;
   attachments?: unknown;
+  harness?: unknown;
   prompt: string;
+}
+
+interface SanitizedHarness {
+  enabled: boolean;
+  maxToolRounds: number;
+  maxToolCalls: number;
+  blockDuplicateCalls: boolean;
+  timeoutSeconds: number;
+  toolRetryOnError: boolean;
+  requireCitation: boolean;
+  mustIncludeKeywords: string[];
+  blockedKeywords: string[];
+  verifyEnabled: boolean;
+  verifyCriteria: string;
+  playbookRules: string;
+}
+
+function sanitizeAgentHarness(raw: unknown): SanitizedHarness {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const clamp = (v: unknown, def: number, min: number, max: number) => {
+    const n = typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : def;
+    return Math.max(min, Math.min(max, n));
+  };
+  const strList = (v: unknown, maxLen: number): string[] => {
+    if (!Array.isArray(v)) return [];
+    const out: string[] = [];
+    for (const item of v) {
+      if (typeof item !== 'string') continue;
+      const t = item.trim().slice(0, 40);
+      if (t && !out.includes(t)) out.push(t);
+      if (out.length >= maxLen) break;
+    }
+    return out;
+  };
+  return {
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : false,
+    maxToolRounds: clamp(obj.maxToolRounds, 4, 1, 8),
+    maxToolCalls: clamp(obj.maxToolCalls, 8, 1, 20),
+    blockDuplicateCalls:
+      typeof obj.blockDuplicateCalls === 'boolean' ? obj.blockDuplicateCalls : true,
+    timeoutSeconds: clamp(obj.timeoutSeconds, 60, 15, 120),
+    toolRetryOnError:
+      typeof obj.toolRetryOnError === 'boolean' ? obj.toolRetryOnError : true,
+    requireCitation:
+      typeof obj.requireCitation === 'boolean' ? obj.requireCitation : false,
+    mustIncludeKeywords: strList(obj.mustIncludeKeywords, 12),
+    blockedKeywords: strList(obj.blockedKeywords, 20),
+    verifyEnabled:
+      typeof obj.verifyEnabled === 'boolean' ? obj.verifyEnabled : false,
+    verifyCriteria:
+      typeof obj.verifyCriteria === 'string' && obj.verifyCriteria.trim()
+        ? obj.verifyCriteria.trim().slice(0, 600)
+        : '结论需有明确依据、条理清晰且无明显幻觉或前后矛盾。',
+    playbookRules:
+      typeof obj.playbookRules === 'string' ? obj.playbookRules.trim().slice(0, 3000) : '',
+  };
 }
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
@@ -1033,6 +1090,34 @@ function normalizeAgentConfig(params: AgentExecutionParams) {
       .join('\n\n');
   }
 
+  const harness = sanitizeAgentHarness(params.harness);
+  if (harness.enabled) {
+    const contractLines: string[] = [];
+    if (harness.playbookRules) {
+      contractLines.push(`【长期准则 / Playbook】\n${harness.playbookRules}`);
+    }
+    if (harness.requireCitation) {
+      contractLines.push(
+        '【证据约束】关键事实与数据必须注明来源（如知识库片段编号 [S1] 或网页来源）；若缺乏可靠依据，必须明确声明不确定，禁止编造。'
+      );
+    }
+    if (harness.mustIncludeKeywords.length > 0) {
+      contractLines.push(
+        `【必含要素】最终回答中请确保涵盖以下要点/术语：${harness.mustIncludeKeywords.join('、')}。`
+      );
+    }
+    if (harness.blockedKeywords.length > 0) {
+      contractLines.push(
+        `【禁止输出】严禁在最终回答中出现以下词汇或表述：${harness.blockedKeywords.join('、')}。`
+      );
+    }
+    if (contractLines.length > 0) {
+      finalSystemInstruction = [finalSystemInstruction, ...contractLines]
+        .filter(Boolean)
+        .join('\n\n');
+    }
+  }
+
   const enabledTools = Array.isArray(params.enabledTools)
     ? Array.from(
         new Set(
@@ -1085,6 +1170,7 @@ function normalizeAgentConfig(params: AgentExecutionParams) {
     customToolMap,
     knowledgeCitations,
     turnInput,
+    harness,
   };
 }
 
@@ -1119,6 +1205,7 @@ async function executeAgentLoop(
     customToolMap,
     knowledgeCitations,
     turnInput,
+    harness,
   } = normalizeAgentConfig(params);
 
   const traceSteps: TraceStep[] = [];
@@ -1155,11 +1242,39 @@ async function executeAgentLoop(
     callbacks?.onCitation?.(item);
   };
 
-  const MAX_ROUNDS = 4;
+  const MAX_ROUNDS = harness.enabled ? harness.maxToolRounds : 4;
+  const MAX_TOTAL_TOOL_CALLS = harness.enabled ? harness.maxToolCalls : 16;
+  const TIMEOUT_MS = harness.enabled ? harness.timeoutSeconds * 1000 : 120_000;
+  const seenCallSignatures = new Set<string>();
   let currentInput: Array<Record<string, unknown>> = turnInput;
   const useStream = Boolean(callbacks?.onDelta || callbacks?.onTrace);
 
+  if (harness.enabled) {
+    const activeFlags: string[] = [
+      `最多 ${MAX_ROUNDS} 轮`,
+      `工具上限 ${MAX_TOTAL_TOOL_CALLS} 次`,
+      `超时 ${harness.timeoutSeconds}s`,
+    ];
+    if (harness.blockDuplicateCalls) activeFlags.push('防死循环');
+    if (harness.toolRetryOnError) activeFlags.push('失败重试');
+    if (harness.requireCitation) activeFlags.push('强制引用');
+    if (harness.verifyEnabled) activeFlags.push('核验闭环');
+    pushTrace({
+      kind: 'thought',
+      title: 'Harness 运行时护栏已启用',
+      detail: activeFlags.join(' · '),
+    });
+  }
+
   for (let round = 0; round < MAX_ROUNDS; round++) {
+    if (Date.now() - startedAt > TIMEOUT_MS) {
+      pushTrace({
+        kind: 'thought',
+        title: `Harness 超时熔断 · ${harness.timeoutSeconds}s`,
+        detail: '已达到单次运行最大时长预算，提前结束循环并返回当前结果。',
+      });
+      break;
+    }
     const requestPayload: Record<string, unknown> = {
       model,
       input: currentInput,
@@ -1320,12 +1435,58 @@ async function executeAgentLoop(
     }
 
     if (pendingCalls.length > 0 && round < MAX_ROUNDS - 1) {
+      if (toolCallCount > MAX_TOTAL_TOOL_CALLS) {
+        pushTrace({
+          kind: 'thought',
+          title: `Harness 工具调用熔断 · 上限 ${MAX_TOTAL_TOOL_CALLS} 次`,
+          detail: '本次运行工具调用次数已达到预算上限，跳过剩余工具调用。',
+        });
+        break;
+      }
       const resultSteps = await Promise.all(
         pendingCalls.map(async (call) => {
+          const sortedArgs = JSON.stringify(call.arguments, Object.keys(call.arguments).sort());
+          const sig = `${call.name}::${sortedArgs}`;
+          if (harness.enabled && harness.blockDuplicateCalls && seenCallSignatures.has(sig)) {
+            pushTrace({
+              kind: 'thought',
+              title: `Harness 防死循环拦截 · ${call.name}`,
+              detail: '检测到完全相同的工具参数被重复调用，已阻止执行并提示模型换用新思路或直接总结。',
+            });
+            return {
+              type: 'function_result',
+              call_id: call.id,
+              name: call.name,
+              result: JSON.stringify({
+                blocked_by_harness: true,
+                reason: '检测到重复的工具调用与相同参数。请基于已有结果直接作答，或调整参数后再调用。',
+              }),
+            };
+          }
+          seenCallSignatures.add(sig);
+
           const customDef = customToolMap.get(call.name);
-          const toolOutput = customDef
+          let toolOutput = customDef
             ? await executeCustomWebhookTool(customDef, call.arguments)
             : executeServerTool(call.name, call.arguments);
+
+          const hasErr =
+            toolOutput &&
+            typeof toolOutput === 'object' &&
+            'error' in (toolOutput as Record<string, unknown>) &&
+            Boolean((toolOutput as Record<string, unknown>).error);
+
+          if (hasErr && harness.enabled && harness.toolRetryOnError) {
+            pushTrace({
+              kind: 'thought',
+              title: `Harness 工具失败重试 · ${call.name}`,
+              detail: '首次调用返回错误，正在自动执行 1 次容错重试。',
+            });
+            toolOutput = customDef
+              ? await executeCustomWebhookTool(customDef, call.arguments)
+              : executeServerTool(call.name, call.arguments);
+          }
+
           pushTrace({
             kind: 'tool_result',
             title: customDef ? `Webhook 返回 · ${customDef.name}` : `工具返回 · ${call.name}`,
@@ -1386,6 +1547,88 @@ async function executeAgentLoop(
   const finalOutput =
     accumulatedText.trim() ||
     'Agent 已完成工具执行，但未返回文本内容，请尝试更明确地描述你的问题。';
+
+  if (harness.enabled && accumulatedText.trim()) {
+    const ruleIssues: string[] = [];
+    const lowerOut = finalOutput.toLowerCase();
+    for (const kw of harness.mustIncludeKeywords) {
+      if (!lowerOut.includes(kw.toLowerCase())) {
+        ruleIssues.push(`缺失必含关键词「${kw}」`);
+      }
+    }
+    for (const bw of harness.blockedKeywords) {
+      if (lowerOut.includes(bw.toLowerCase())) {
+        ruleIssues.push(`触发屏蔽词「${bw}」`);
+      }
+    }
+    if (harness.requireCitation && knowledgeCitations.length > 0) {
+      const hasRef = /\[S\d+\]|来源|引用|《/.test(finalOutput);
+      if (!hasRef) ruleIssues.push('已命中知识库片段但回复中未标注引用来源');
+    }
+
+    let evalNote = '';
+    if (harness.verifyEnabled && Date.now() - startedAt < TIMEOUT_MS) {
+      try {
+        const evalRes = await ai.interactions.create({
+          model: 'gemini-3.5-flash-lite',
+          store: false,
+          system_instruction:
+            '你是严格的 AI 输出校验器（Harness Evaluator）。请根据校验标准对回答进行评估，仅返回纯 JSON：{"passed":true或false,"score":0-100整数,"note":"不超过60字的简明核验结论"}。',
+          input: [
+            {
+              type: 'user_input',
+              content: [
+                {
+                  type: 'text',
+                  text: `校验标准：${harness.verifyCriteria}\n\n用户问题：${params.prompt.slice(0, 1000)}\n\n待核验回答：${finalOutput.slice(0, 3500)}`,
+                },
+              ],
+            },
+          ],
+          generation_config: { thinking_level: 'minimal' },
+        } as never);
+        const evalObj = evalRes as unknown as Record<string, unknown>;
+        const evalSteps = Array.isArray(evalObj.steps) ? (evalObj.steps as Array<Record<string, unknown>>) : [];
+        const rawEvalText = evalSteps
+          .flatMap((st) => (st.type === 'model_output' && Array.isArray(st.content) ? st.content : []))
+          .map((bl) => {
+            const b = bl as Record<string, unknown>;
+            return b.type === 'text' && typeof b.text === 'string' ? b.text : '';
+          })
+          .join('');
+        const matchJson = rawEvalText.match(/\{[\s\S]*\}/);
+        if (matchJson) {
+          const parsed = JSON.parse(matchJson[0]) as Record<string, unknown>;
+          const ok = Boolean(parsed.passed);
+          const sc = typeof parsed.score === 'number' ? Math.round(parsed.score) : ok ? 90 : 50;
+          const nt = typeof parsed.note === 'string' ? parsed.note.trim() : '';
+          evalNote = `AI 核验：${ok ? '通过' : '未通过'} (${sc}分)${nt ? ` · ${nt}` : ''}`;
+          if (!ok) ruleIssues.push(`AI 核验未通过 (${sc}分)`);
+        }
+      } catch {
+        evalNote = 'AI 核验：模型暂不可用，已完成本地硬规则校验';
+      }
+    }
+
+    if (
+      ruleIssues.length > 0 ||
+      evalNote ||
+      harness.mustIncludeKeywords.length > 0 ||
+      harness.blockedKeywords.length > 0 ||
+      harness.requireCitation
+    ) {
+      const passedAll = ruleIssues.length === 0;
+      const lines: string[] = [];
+      if (evalNote) lines.push(evalNote);
+      if (ruleIssues.length > 0) lines.push(`发现问题：${ruleIssues.join('；')}`);
+      else lines.push('所有本地硬规则（引用/必含词/屏蔽词）检查通过。');
+      pushTrace({
+        kind: 'thought',
+        title: passedAll ? 'Harness 校验门 · 通过' : 'Harness 校验门 · 需关注',
+        detail: lines.join('\n'),
+      });
+    }
+  }
 
   return {
     outputText: finalOutput,
@@ -1508,6 +1751,7 @@ async function startServer() {
           knowledgeDocs: body.knowledgeDocs,
           history: body.history,
           attachments: body.attachments,
+          harness: body.harness,
           prompt,
         },
         {

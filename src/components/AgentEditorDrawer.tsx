@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { GitCompare, History, Plus, RotateCcw, Save, Trash2, X } from 'lucide-react';
+import { GitCompare, History, Plus, RotateCcw, Save, ShieldCheck, Trash2, X } from 'lucide-react';
 import {
   AgentCategory,
   AgentConfig,
@@ -23,10 +23,18 @@ import {
 import { getMillis } from '../lib/firestoreService';
 import { computeLineDiff } from '../lib/textDiff';
 import { loadWorkspaceSettings } from '../lib/workspaceSettings';
+import {
+  DEFAULT_HARNESS_CONFIG,
+  loadAgentHarness,
+  saveAgentHarness,
+  type AgentHarnessConfig,
+} from '../lib/agentHarness';
+import { AgentHarnessPanel } from './AgentHarnessPanel';
 
 interface AgentEditorDrawerProps {
   open: boolean;
   editingAgent: AgentConfig | null;
+  initialTab?: 'config' | 'harness' | 'versions';
   knowledgeDocs: KnowledgeDoc[];
   customTools: CustomTool[];
   versions: AgentVersion[];
@@ -68,6 +76,7 @@ function formatVersionTime(ver: AgentVersion): string {
 export function AgentEditorDrawer({
   open,
   editingAgent,
+  initialTab = 'config',
   knowledgeDocs,
   customTools,
   versions,
@@ -78,8 +87,9 @@ export function AgentEditorDrawer({
   onCreateSnapshot,
   onDeleteVersion,
 }: AgentEditorDrawerProps) {
-  const [tab, setTab] = useState<'config' | 'versions'>('config');
+  const [tab, setTab] = useState<'config' | 'harness' | 'versions'>('config');
   const [draft, setDraft] = useState<AgentDraftInput>(DEFAULT_DRAFT);
+  const [harness, setHarness] = useState<AgentHarnessConfig>(DEFAULT_HARNESS_CONFIG);
   const [newStarter, setNewStarter] = useState('');
   const [snapshotNote, setSnapshotNote] = useState('');
   const [savingSnapshot, setSavingSnapshot] = useState(false);
@@ -91,7 +101,7 @@ export function AgentEditorDrawer({
 
   useEffect(() => {
     if (!open) return;
-    setTab('config');
+    setTab(editingAgent ? initialTab : 'config');
     setError('');
     setNotice('');
     setNewStarter('');
@@ -100,6 +110,7 @@ export function AgentEditorDrawer({
     setDiffBaseVersionId(null);
     setDiffTargetKey('current');
     if (editingAgent) {
+      setHarness(loadAgentHarness(editingAgent.id));
       setDraft({
         name: editingAgent.name,
         description: editingAgent.description,
@@ -114,6 +125,7 @@ export function AgentEditorDrawer({
         starterPrompts: [...editingAgent.starterPrompts],
       });
     } else {
+      setHarness({ ...DEFAULT_HARNESS_CONFIG });
       const ws = loadWorkspaceSettings();
       setDraft({
         ...DEFAULT_DRAFT,
@@ -251,6 +263,9 @@ export function AgentEditorDrawer({
     }
     setError('');
     try {
+      if (editingAgent?.id) {
+        saveAgentHarness(editingAgent.id, harness);
+      }
       await onSave(draft, editingAgent?.id, snapshotNote.trim());
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败，请稍后重试。');
@@ -304,6 +319,21 @@ export function AgentEditorDrawer({
               </button>
               <button
                 type="button"
+                onClick={() => setTab('harness')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  tab === 'harness'
+                    ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Harness 护栏</span>
+                {harness.enabled && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                )}
+              </button>
+              <button
+                type="button"
                 onClick={() => setTab('versions')}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                   tab === 'versions'
@@ -321,7 +351,17 @@ export function AgentEditorDrawer({
           </div>
         )}
 
-        {tab === 'versions' && editingAgent ? (
+        {tab === 'harness' && editingAgent ? (
+          <div className="flex-1 overflow-y-auto px-6 py-6">
+            <AgentHarnessPanel
+              value={harness}
+              onChange={(next) => {
+                setHarness(next);
+                saveAgentHarness(editingAgent.id, next);
+              }}
+            />
+          </div>
+        ) : tab === 'versions' && editingAgent ? (
           <div className="flex-1 overflow-y-auto px-6 py-6 space-y-5">
             {/* Manual Snapshot Box */}
             <div className="p-4 bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-xl space-y-3">
@@ -1052,7 +1092,7 @@ export function AgentEditorDrawer({
             onClick={onClose}
             className="px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors"
           >
-            {tab === 'versions' ? '关闭' : '取消'}
+            {tab === 'versions' || tab === 'harness' ? '关闭' : '取消'}
           </button>
           {tab === 'config' && (
             <button
@@ -1062,6 +1102,18 @@ export function AgentEditorDrawer({
               className="px-5 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60 transition-colors"
             >
               {saving ? '保存中...' : editingAgent ? '保存修改' : '创建 Agent'}
+            </button>
+          )}
+          {tab === 'harness' && editingAgent && (
+            <button
+              type="button"
+              onClick={() => {
+                saveAgentHarness(editingAgent.id, harness);
+                onClose();
+              }}
+              className="px-5 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors"
+            >
+              完成配置
             </button>
           )}
         </div>

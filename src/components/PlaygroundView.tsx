@@ -25,6 +25,7 @@ import {
   RotateCcw,
   Send,
   Settings2,
+  ShieldCheck,
   Square,
   Trash2,
   Volume2,
@@ -56,6 +57,11 @@ import {
   type ContextCompressionState,
 } from './ContextCompressModal';
 import { estimateTextTokens, formatTokenCount } from '../lib/tokenCost';
+import {
+  getHarnessBadgeLabel,
+  loadAgentHarness,
+  subscribeAgentHarness,
+} from '../lib/agentHarness';
 
 export interface StreamingDraft {
   content: string;
@@ -96,7 +102,7 @@ interface PlaygroundViewProps {
   onRetryLastResponse: () => Promise<void>;
   onAddEvalCase: (suiteId: string, newCase: Omit<EvalCase, 'id'>) => Promise<void>;
   onCreateEvalSuiteWithCase: (name: string, newCase: Omit<EvalCase, 'id'>) => Promise<void>;
-  onEditAgent: (agent: AgentConfig) => void;
+  onEditAgent: (agent: AgentConfig, initialTab?: 'config' | 'harness' | 'versions') => void;
   onGoToAgents: () => void;
   onGoToEvals: () => void;
 }
@@ -227,6 +233,20 @@ export function PlaygroundView({
   const activeAgent = useMemo(
     () => agents.find((a) => a.id === activeAgentId) || agents[0] || null,
     [agents, activeAgentId]
+  );
+
+  const [harnessRev, setHarnessRev] = useState(0);
+  useEffect(() => {
+    return subscribeAgentHarness((changedId) => {
+      if (!changedId || changedId === activeAgent?.id) {
+        setHarnessRev((r) => r + 1);
+      }
+    });
+  }, [activeAgent?.id]);
+
+  const activeHarness = useMemo(
+    () => loadAgentHarness(activeAgent?.id),
+    [activeAgent?.id, activeAgent?.updatedAt, harnessRev]
   );
 
   const attachedDocs = useMemo(() => {
@@ -835,6 +855,14 @@ export function PlaygroundView({
         run: () => handleExportMarkdown(),
       },
       {
+        cmd: '/harness',
+        alias: ['guard', '护栏', '校验'],
+        label: 'Harness 护栏配置',
+        desc: '调整轮次上限、防死循环、引用约束与核验环',
+        disabled: !activeAgent,
+        run: () => activeAgent && onEditAgent(activeAgent, 'harness'),
+      },
+      {
         cmd: '/new',
         alias: ['reset', '新建'],
         label: '新建会话',
@@ -1155,6 +1183,20 @@ export function PlaygroundView({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => onEditAgent(activeAgent, 'harness')}
+                title="点击配置此 Agent 的 Harness 运行时护栏（轮次/防死循环/引用/核验环）"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                  activeHarness.enabled
+                    ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
+                    : 'text-slate-600 dark:text-slate-300 border-transparent hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline">{getHarnessBadgeLabel(activeHarness)}</span>
+                <span className="lg:hidden hidden sm:inline">Harness</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setArenaMode(true)}

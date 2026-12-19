@@ -68,6 +68,7 @@ import {
 } from './lib/firestoreService';
 import { makeEdgeId, makeStepId } from './lib/workflowGraph';
 import { consumeSsePost } from './lib/sse';
+import { loadAgentHarness } from './lib/agentHarness';
 import {
   buildAgentsExport,
   buildEvalSuitesExport,
@@ -332,10 +333,13 @@ function WorkspaceApp() {
     void loadWorkspace(user.uid, user);
   }, [authReady, user, loadWorkspace]);
 
+  const [editorInitialTab, setEditorInitialTab] = useState<'config' | 'harness' | 'versions'>('config');
+
   // Load version snapshots whenever opening the editor for an existing agent
   const openEditorForAgent = useCallback(
-    async (agent: AgentConfig | null) => {
+    async (agent: AgentConfig | null, initialTab: 'config' | 'harness' | 'versions' = 'config') => {
       setEditingAgent(agent);
+      setEditorInitialTab(agent ? initialTab : 'config');
       setEditorOpen(true);
       if (!agent || !user) {
         setAgentVersions([]);
@@ -1109,6 +1113,7 @@ function WorkspaceApp() {
           knowledgeDocs: attachedDocs,
           customTools: attachedCustomTools,
           history: historyPayload,
+          harness: loadAgentHarness(agent.id),
           prompt: text,
           ...(attachmentRequestPayload ? { attachments: attachmentRequestPayload } : {}),
         },
@@ -1727,7 +1732,7 @@ function WorkspaceApp() {
               onRetryLastResponse={handleRetryLastResponse}
               onAddEvalCase={handleAddEvalCase}
               onCreateEvalSuiteWithCase={handleCreateEvalSuiteWithCase}
-              onEditAgent={(agent) => void openEditorForAgent(agent)}
+              onEditAgent={(agent, initialTab) => void openEditorForAgent(agent, initialTab)}
               onGoToAgents={() => setSection('agents')}
               onGoToEvals={() => setSection('evals')}
             />
@@ -1813,6 +1818,7 @@ function WorkspaceApp() {
       <AgentEditorDrawer
         open={editorOpen}
         editingAgent={editingAgent}
+        initialTab={editorInitialTab}
         knowledgeDocs={knowledgeDocs}
         customTools={customTools}
         versions={agentVersions}
