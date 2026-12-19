@@ -2089,14 +2089,238 @@ async function startServer() {
     }
   });
 
+  async function judgeEvalCaseWithAi(params: {
+    prompt: string;
+    actualOutput: string;
+    judgeCriteria: string;
+    expectedKeywords: string[];
+  }): Promise<{
+    aiOk: boolean;
+    judgePass: boolean;
+    judgeScore: number;
+    confidence: number;
+    reason: string;
+  }> {
+    const { prompt, actualOutput, judgeCriteria, expectedKeywords } = params;
+    const trimmedOutput = actualOutput.trim();
+    if (!trimmedOutput) {
+      return {
+        aiOk: true,
+        judgePass: false,
+        judgeScore: 0,
+        confidence: 100,
+        reason: '[AI Judge] 回答内容为空，未通过评测。',
+      };
+    }
+
+    try {
+      const criterionText = judgeCriteria.trim()
+        ? judgeCriteria.trim().slice(0, 600)
+        : '准确、完整且有条理地回答用户问题，没有明显事实错误或跑题。';
+
+      const kwHint =
+        expectedKeywords.length > 0
+          ? ` Expected key points/terms include: ${expectedKeywords.join(', ')}.`
+          : '';
+
+      const decisionRes = await decisionsAi.decisions.create({
+        model: 'gemini-decision-2',
+        input: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              user_prompt: prompt.slice(0, 2000),
+              agent_output: trimmedOutput.slice(0, 6000),
+              evaluation_criteria: criterionText,
+              expected_keywords: expectedKeywords,
+            }),
+          },
+        ],
+        questions: {
+          criteria_met: {
+            type: 'noul',
+            instructions: `Does the agent output satisfy the evaluation criteria for the user prompt? Criteria: "${criterionText}".${kwHint}`,
+            criteria: {
+              true_description: `The output clearly meets the stated criteria and accurately fulfills the prompt: ${criterionText}`,
+              false_description: `The output misses key requirements, is inaccurate, or fails to satisfy: ${criterionText}`,
+            },
+          },
+          quality_solid: {
+            type: 'noul',
+            instructions:
+              'Is the agent output coherent, relevant, factually consistent, and free of refusals or severe hallucinations?',
+            criteria: {
+              true_description:
+                'The response directly answers the prompt clearly without hallucinating or refusing unnecessarily.',
+              false_description:
+                'The response is off-topic, incoherent, contradictory, empty, or unnecessarily refuses.',
+            },
+          },
+        },
+      });
+
+      const critAns = decisionRes.answers?.criteria_met;
+      const qualAns = decisionRes.answers?.quality_solid;
+      const critNoul = critAns && critAns.type === 'noul' ? critAns : null;
+      const qualNoul = qualAns && qualAns.type === 'noul' ? qualAns : null;
+
+      if (!critNoul && !qualNoul) {
+        return {
+          aiOk: false,
+          judgePass: false,
+          judgeScore: 0,
+          confidence: 0,
+          reason: 'AI Judge 未返回有效结论',
+        };
+      }
+
+      const critProb = critNoul ? critNoul.noul : qualNoul!.noul;
+      const qualProb = qualNoul ? qualNoul.noul : critProb;
+      const avgConf = Math.round(
+        (((critNoul ? critNoul.confidence : 0.7) + (qualNoul ? qualNoul.confidence : 0.7)) / 2) *
+          100
+      );
+
+      const weightedProb = judgeCriteria.trim()
+        ? critProb * 0.75 + qualProb * 0.25
+        : critProb * 0.55 + qualProb * 0.45;
+      const judgeScore = Math.max(0, Math.min(100, Math.round(weightedProb * 100)));
+      const judgePass = critProb >= 0.55 && judgeScore >= 60;
+
+      const summary = judgePass
+        ? `满足评分标准（质量 ${Math.round(qualProb * 100)}% · 达标 ${Math.round(critProb * 100)}%）`
+        : `未完全满足要求（质量 ${Math.round(qualProb * 100)}% · 达标 ${Math.round(critProb * 100)}%）`;
+
+      return {
+        aiOk: true,
+        judgePass,
+        judgeScore,
+        confidence: avgConf,
+        reason: `[AI Judge · 置信度 ${avgConf}%] ${summary}`,
+      };
+    } catch (err) {
+      console.error('[Eval AI Judge Error]', err);
+      return {
+        aiOk: false,
+        judgePass: false,
+        judgeScore: 0,
+        confidence: 0,
+        reason: 'AI Judge 调用失败',
+      };
+    }
+  }
+
+  // On-demand AI Semantic Judge endpoint (re-score an existing eval case output)
+  app.post('/api/eval/judge', async (req, res) => {
+    try {
+      const body = req.body as {
+        prompt?: unknown;
+        actualOutput?: unknown;
+        judgeCriteria?: unknown;
+        expectedKeywords?: unknown;
+        judgeMode?: unknown;
+      };
+      const prompt = typeof body?.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : '';
+      const actualOutput =
+        typeof body?.actualOutput === 'string' ? body.actualOutput.trim().slice(0, 8000) : '';
+      const judgeCriteria =
+        typeof body?.judgeCriteria === 'string' ? body.judgeCriteria.trim().slice(0, 1000) : '';
+      const expectedKeywords = Array.isArray(body?.expectedKeywords)
+        ? body.expectedKeywords
+            .map((k) => String(k || '').trim())
+            .filter(Boolean)
+            .slice(0, 12)
+        : [];
+      const judgeMode =
+        body?.judgeMode === 'ai' || body?.judgeMode === 'keyword' || body?.judgeMode === 'hybrid'
+          ? body.judgeMode
+          : 'hybrid';
+
+      if (!prompt) {
+        res.status(400).json({ error: '缺少用例问题内容。' });
+        return;
+      }
+
+      const lowerOut = actualOutput.toLowerCase();
+      const matchedKeywords: string[] = [];
+      const missingKeywords: string[] = [];
+      for (const kw of expectedKeywords) {
+        if (lowerOut.includes(kw.toLowerCase())) matchedKeywords.push(kw);
+        else missingKeywords.push(kw);
+      }
+      const keywordPass = missingKeywords.length === 0;
+      const keywordScore =
+        expectedKeywords.length > 0
+          ? Math.round((matchedKeywords.length / expectedKeywords.length) * 100)
+          : 100;
+
+      if (judgeMode === 'keyword') {
+        res.json({
+          passed: keywordPass,
+          score: keywordScore,
+          confidence: 100,
+          matchedKeywords,
+          missingKeywords,
+          reason:
+            expectedKeywords.length === 0
+              ? '未配置关键词，按默认通过处理。'
+              : keywordPass
+                ? `已全部命中 ${expectedKeywords.length} 个期望关键词。`
+                : `缺少关键词：${missingKeywords.join('、')}。`,
+        });
+        return;
+      }
+
+      const judged = await judgeEvalCaseWithAi({
+        prompt,
+        actualOutput,
+        judgeCriteria,
+        expectedKeywords,
+      });
+
+      if (!judged.aiOk) {
+        res.status(502).json({ error: 'AI 自动评分服务暂时不可用，请稍后重试。' });
+        return;
+      }
+
+      const useBlend = judgeMode === 'hybrid' && expectedKeywords.length > 0;
+      const passed = useBlend ? keywordPass && judged.judgePass : judged.judgePass;
+      const score = useBlend
+        ? Math.round((keywordScore + judged.judgeScore) / 2)
+        : judged.judgeScore;
+      const reason =
+        useBlend && missingKeywords.length > 0
+          ? `${judged.reason}；缺失关键词：${missingKeywords.join('、')}`
+          : judged.reason;
+
+      res.json({
+        passed,
+        score,
+        confidence: judged.confidence,
+        matchedKeywords,
+        missingKeywords,
+        reason: truncateStr(reason, 240),
+      });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      console.error('[Eval Judge Endpoint Error]', err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
   // Batch Agent Regression Evaluation runner (SSE)
   app.post('/api/eval/run', async (req, res) => {
     const body = req.body as {
       agent?: Record<string, unknown>;
       cases?: unknown;
+      judgeMode?: unknown;
     };
     const agent = body?.agent && typeof body.agent === 'object' ? body.agent : null;
     const rawCases = Array.isArray(body?.cases) ? body.cases.slice(0, 25) : [];
+    const judgeMode: 'keyword' | 'ai' | 'hybrid' =
+      body?.judgeMode === 'keyword' || body?.judgeMode === 'ai' || body?.judgeMode === 'hybrid'
+        ? body.judgeMode
+        : 'hybrid';
 
     if (!agent) {
       res.status(400).json({ error: '缺少待评测的 Agent 配置。' });
@@ -2183,72 +2407,36 @@ async function startServer() {
               ? Math.round((matchedKeywords.length / expectedKeywords.length) * 100)
               : 100;
 
-          // 2) Optional LLM-as-Judge rubric evaluation via structured JSON output
-          if (judgeCriteria) {
-            const judgeResp = await ai.interactions.create({
-              model: 'gemini-helium',
-              input: [
-                {
-                  type: 'text',
-                  text: [
-                    '你是一名客观严谨的 AI 输出评测专家。请仅根据评分标准评判 Agent 的实际回答是否合格。',
-                    `【用户问题】\n${prompt}`,
-                    `【Agent 实际输出】\n${actualOutput.slice(0, 6000)}`,
-                    `【评分标准】\n${judgeCriteria}`,
-                    expectedKeywords.length > 0
-                      ? `【必须包含的关键词参考】${expectedKeywords.join('、')}（未命中：${missingKeywords.join('、') || '无'}）`
-                      : '',
-                    '请给出 0-100 的整数评分（>= 70 视为通过）、是否通过的布尔值，以及一句简洁的中文评语（不超过 120 字）。',
-                  ]
-                    .filter(Boolean)
-                    .join('\n\n'),
-                },
-              ],
-              response_format: {
-                type: 'text',
-                mime_type: 'application/json',
-                schema: {
-                  type: 'object',
-                  properties: {
-                    pass: { type: 'boolean' },
-                    score: { type: 'number' },
-                    reason: { type: 'string' },
-                  },
-                  required: ['pass', 'score', 'reason'],
-                },
-              },
-              generation_config: {
-                thinking_level: 'low',
-              },
-              store: false,
+          // 2) Calibrated AI Semantic Judge (gemini-decision-2) when enabled
+          const shouldRunAiJudge =
+            judgeMode === 'ai' || (judgeMode === 'hybrid' && (Boolean(judgeCriteria) || expectedKeywords.length === 0));
+
+          if (shouldRunAiJudge) {
+            const judged = await judgeEvalCaseWithAi({
+              prompt,
+              actualOutput,
+              judgeCriteria,
+              expectedKeywords,
             });
 
-            let judgePass = keywordPass;
-            let judgeScore = keywordScore;
-            let judgeReason = '已完成模型评分。';
-            try {
-              const parsed = JSON.parse((judgeResp.output_text || '{}').trim()) as {
-                pass?: unknown;
-                score?: unknown;
-                reason?: unknown;
-              };
-              if (typeof parsed.pass === 'boolean') judgePass = parsed.pass;
-              if (typeof parsed.score === 'number' && Number.isFinite(parsed.score)) {
-                judgeScore = Math.max(0, Math.min(100, Math.round(parsed.score)));
-              }
-              if (typeof parsed.reason === 'string' && parsed.reason.trim()) {
-                judgeReason = parsed.reason.trim().slice(0, 200);
-              }
-            } catch {
-              judgeReason = '模型评分返回格式异常，已回退为关键词校验结果。';
+            if (judged.aiOk) {
+              const useBlend = judgeMode === 'hybrid' && expectedKeywords.length > 0;
+              passed = useBlend ? keywordPass && judged.judgePass : judged.judgePass;
+              score = useBlend
+                ? Math.round((keywordScore + judged.judgeScore) / 2)
+                : judged.judgeScore;
+              reason =
+                useBlend && missingKeywords.length > 0
+                  ? `${judged.reason}；缺失关键词：${missingKeywords.join('、')}`
+                  : judged.reason;
+            } else {
+              passed = keywordPass;
+              score = keywordScore;
+              reason =
+                expectedKeywords.length > 0
+                  ? `AI Judge 暂不可用，已回退关键词校验（缺失：${missingKeywords.join('、') || '无'}）。`
+                  : 'AI Judge 暂不可用，已按响应成功计分。';
             }
-
-            passed = keywordPass && judgePass;
-            score = expectedKeywords.length > 0 ? Math.round((keywordScore + judgeScore) / 2) : judgeScore;
-            reason =
-              missingKeywords.length > 0
-                ? `缺少关键词：${missingKeywords.join('、')}；${judgeReason}`
-                : judgeReason;
           } else {
             passed = keywordPass;
             score = keywordScore;

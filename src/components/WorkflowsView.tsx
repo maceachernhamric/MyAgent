@@ -1498,6 +1498,7 @@ export function WorkflowsView({
                 {/* Visual DAG Node Canvas */}
                 {mode === 'canvas' && (
                   <WorkflowCanvas
+                    key={selectedWorkflow.id}
                     workflowName={selectedWorkflow.name}
                     agents={agents}
                     steps={draftSteps}

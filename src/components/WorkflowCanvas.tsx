@@ -18,6 +18,7 @@ import {
   Maximize2,
   Minus,
   Plus,
+  Redo2,
   RotateCcw,
   Save,
   SkipForward,
@@ -170,10 +171,29 @@ export function WorkflowCanvas({
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
   const [templateCategory, setTemplateCategory] = useState<'all' | WorkflowTemplateCategory>('all');
-  const [undoSnapshot, setUndoSnapshot] = useState<{
-    steps: WorkflowStep[];
-    edges: WorkflowEdge[];
-  } | null>(null);
+  const [templateUndoBanner, setTemplateUndoBanner] = useState(false);
+  const [historyPast, setHistoryPast] = useState<
+    Array<{ steps: WorkflowStep[]; edges: WorkflowEdge[] }>
+  >([]);
+  const [historyFuture, setHistoryFuture] = useState<
+    Array<{ steps: WorkflowStep[]; edges: WorkflowEdge[] }>
+  >([]);
+  const dragOriginSnapshotRef = useRef<{ steps: WorkflowStep[]; edges: WorkflowEdge[] } | null>(
+    null
+  );
+  const MAX_HISTORY = 40;
+  const cloneSnapshot = (s: WorkflowStep[], e: WorkflowEdge[]) => ({
+    steps: s.map((item) => ({ ...item })),
+    edges: e.map((item) => ({ ...item })),
+  });
+  const pushSnapshot = (snap: { steps: WorkflowStep[]; edges: WorkflowEdge[] }) => {
+    setHistoryPast((prev) => [...prev.slice(-(MAX_HISTORY - 1)), snap]);
+    setHistoryFuture([]);
+  };
+  const commitGraphChange = (nextSteps: WorkflowStep[], nextEdges: WorkflowEdge[]) => {
+    pushSnapshot(cloneSnapshot(stepsRef.current, edgesRef.current));
+    onChangeGraph(nextSteps, nextEdges);
+  };
   const templateMenuRef = useRef<HTMLDivElement | null>(null);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [exportDarkBg, setExportDarkBg] = useState(false);
@@ -221,18 +241,18 @@ export function WorkflowCanvas({
     }
   }, [edges, selectedEdgeId]);
 
-  // Auto-dismiss transient canvas error notices (keep longer when undo available)
+  // Auto-dismiss transient canvas error notices (keep longer when template undo available)
   useEffect(() => {
     if (!canvasNotice) return;
     const t = window.setTimeout(
       () => {
         setCanvasNotice('');
-        setUndoSnapshot(null);
+        setTemplateUndoBanner(false);
       },
-      undoSnapshot ? 9000 : 3800
+      templateUndoBanner ? 9000 : 3800
     );
     return () => window.clearTimeout(t);
-  }, [canvasNotice, undoSnapshot]);
+  }, [canvasNotice, templateUndoBanner]);
 
   // Close template / export popovers on outside click or Escape
   useEffect(() => {
@@ -478,7 +498,7 @@ export function WorkflowCanvas({
               conditionType: 'always',
               conditionValue: '',
             };
-            onChangeGraph(currentSteps, [...currentEdges, newEdge]);
+            commitGraphChange(currentSteps, [...currentEdges, newEdge]);
             setSelectedNodeId(null);
             setSelectedEdgeId(newEdge.id);
             setInspectorOpen(true);
@@ -487,6 +507,10 @@ export function WorkflowCanvas({
         setDragWire(null);
       }
 
+      if (dragNode?.moved && dragOriginSnapshotRef.current) {
+        pushSnapshot(dragOriginSnapshotRef.current);
+      }
+      dragOriginSnapshotRef.current = null;
       setDragNode(null);
       setPanState(null);
       setAlignGuides({ x: [], y: [] });
@@ -520,7 +544,7 @@ export function WorkflowCanvas({
       y: clampCoord(avgY, 16, 3400),
     };
     const nextSteps = [...steps, newStep];
-    onChangeGraph(nextSteps, edges);
+    commitGraphChange(nextSteps, edges);
     setSelectedEdgeId(null);
     setSelectedNodeId(newStep.id);
     setInspectorOpen(true);
@@ -528,7 +552,7 @@ export function WorkflowCanvas({
 
   const handleAutoLayout = () => {
     const laidOut = autoLayoutWorkflow(steps, edges);
-    onChangeGraph(laidOut, edges);
+    commitGraphChange(laidOut, edges);
     setPan({ x: 16, y: 16 });
     setZoom(laidOut.length >= 4 ? 0.85 : 0.95);
   };
@@ -540,12 +564,9 @@ export function WorkflowCanvas({
 
   const handleApplyTemplate = (template: WorkflowTopologyTemplate) => {
     if (agents.length === 0) return;
-    setUndoSnapshot({
-      steps: steps.map((s) => ({ ...s })),
-      edges: edges.map((e) => ({ ...e })),
-    });
     const built = template.build(agents);
-    onChangeGraph(built.steps, built.edges);
+    commitGraphChange(built.steps, built.edges);
+    setTemplateUndoBanner(true);
     setSelectedNodeId(built.selectNodeId || null);
     setSelectedEdgeId(built.selectEdgeId || null);
     setInspectorOpen(true);
@@ -555,14 +576,60 @@ export function WorkflowCanvas({
     setCanvasNotice(built.notice);
   };
 
-  const handleUndoTemplate = () => {
-    if (!undoSnapshot) return;
-    onChangeGraph(undoSnapshot.steps, undoSnapshot.edges);
-    setSelectedNodeId(null);
-    setSelectedEdgeId(null);
-    setUndoSnapshot(null);
-    setCanvasNotice('');
+  const handleUndo = () => {
+    if (running || historyPast.length === 0) return;
+    const previous = historyPast[historyPast.length - 1];
+    const current = cloneSnapshot(stepsRef.current, edgesRef.current);
+    setHistoryPast((prev) => prev.slice(0, -1));
+    setHistoryFuture((prev) => [...prev.slice(-(MAX_HISTORY - 1)), current]);
+    onChangeGraph(previous.steps, previous.edges);
+    setTemplateUndoBanner(false);
+    setCanvasNotice('已撤销上一步画布编辑');
   };
+
+  const handleRedo = () => {
+    if (running || historyFuture.length === 0) return;
+    const next = historyFuture[historyFuture.length - 1];
+    const current = cloneSnapshot(stepsRef.current, edgesRef.current);
+    setHistoryFuture((prev) => prev.slice(0, -1));
+    setHistoryPast((prev) => [...prev.slice(-(MAX_HISTORY - 1)), current]);
+    onChangeGraph(next.steps, next.edges);
+    setTemplateUndoBanner(false);
+    setCanvasNotice('已重做上一步画布编辑');
+  };
+
+  // Global keyboard shortcuts: Ctrl/Cmd+Z (undo), Ctrl/Cmd+Shift+Z or Ctrl+Y (redo)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (running) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        if (historyPast.length > 0) {
+          e.preventDefault();
+          handleUndo();
+        }
+      } else if ((key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey)) {
+        if (historyFuture.length > 0) {
+          e.preventDefault();
+          handleRedo();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   const handleExportTopology = async (format: 'svg' | 'png') => {
     if (steps.length === 0 || exportingImage) return;
@@ -594,7 +661,7 @@ export function WorkflowCanvas({
   };
 
   const handleUpdateNode = (stepId: string, patch: Partial<WorkflowStep>) => {
-    onChangeGraph(
+    commitGraphChange(
       steps.map((s) => (s.id === stepId ? { ...s, ...patch } : s)),
       edges
     );
@@ -602,7 +669,7 @@ export function WorkflowCanvas({
 
   const handleDeleteNode = (stepId: string) => {
     if (steps.length <= 1) return;
-    onChangeGraph(
+    commitGraphChange(
       steps.filter((s) => s.id !== stepId),
       edges.filter((e) => e.fromStepId !== stepId && e.toStepId !== stepId)
     );
@@ -610,14 +677,14 @@ export function WorkflowCanvas({
   };
 
   const handleUpdateEdge = (edgeId: string, patch: Partial<WorkflowEdge>) => {
-    onChangeGraph(
+    commitGraphChange(
       steps,
       edges.map((e) => (e.id === edgeId ? { ...e, ...patch } : e))
     );
   };
 
   const handleDeleteEdge = (edgeId: string) => {
-    onChangeGraph(
+    commitGraphChange(
       steps,
       edges.filter((e) => e.id !== edgeId)
     );
@@ -659,6 +726,31 @@ export function WorkflowCanvas({
             <LayoutGrid className="w-3.5 h-3.5" />
             <span>自动排版</span>
           </button>
+          <div className="inline-flex items-center rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 overflow-hidden">
+            <button
+              type="button"
+              disabled={running || historyPast.length === 0}
+              onClick={handleUndo}
+              title={`撤销 (Ctrl+Z)${historyPast.length > 0 ? ` · 可撤销 ${historyPast.length} 步` : ''}`}
+              aria-label="撤销"
+              className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-35 disabled:cursor-not-allowed whitespace-nowrap"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">撤销</span>
+            </button>
+            <span className="w-px h-4 bg-slate-200 dark:bg-slate-700" aria-hidden="true" />
+            <button
+              type="button"
+              disabled={running || historyFuture.length === 0}
+              onClick={handleRedo}
+              title={`重做 (Ctrl+Shift+Z)${historyFuture.length > 0 ? ` · 可重做 ${historyFuture.length} 步` : ''}`}
+              aria-label="重做"
+              className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-35 disabled:cursor-not-allowed whitespace-nowrap"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">重做</span>
+            </button>
+          </div>
           <div ref={templateMenuRef} className="relative">
             <button
               type="button"
@@ -1008,10 +1100,10 @@ export function WorkflowCanvas({
                 </span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                {undoSnapshot && !topology.hasCycle && (
+                {templateUndoBanner && historyPast.length > 0 && !topology.hasCycle && (
                   <button
                     type="button"
-                    onClick={handleUndoTemplate}
+                    onClick={handleUndo}
                     className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/70 border border-blue-200 dark:border-blue-800 rounded hover:bg-blue-100 dark:hover:bg-blue-900/60 whitespace-nowrap"
                   >
                     <Undo2 className="w-3 h-3" />
@@ -1023,7 +1115,7 @@ export function WorkflowCanvas({
                     type="button"
                     onClick={() => {
                       setCanvasNotice('');
-                      setUndoSnapshot(null);
+                      setTemplateUndoBanner(false);
                     }}
                     className="p-0.5 text-amber-700/70 hover:text-amber-900 dark:hover:text-amber-100"
                     aria-label="关闭提示"
@@ -1463,6 +1555,10 @@ export function WorkflowCanvas({
                     setSelectedNodeId(step.id);
                     setInspectorOpen(true);
                     if (!running) {
+                      dragOriginSnapshotRef.current = cloneSnapshot(
+                        stepsRef.current,
+                        edgesRef.current
+                      );
                       setDragNode({
                         stepId: step.id,
                         startClientX: e.clientX,

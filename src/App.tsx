@@ -11,6 +11,7 @@ import {
   MessageSquare,
   Moon,
   Plus,
+  Search,
   Sun,
   Wrench,
   X,
@@ -107,6 +108,7 @@ import { KnowledgeView } from './components/KnowledgeView';
 import { ToolsView } from './components/ToolsView';
 import { RunsView } from './components/RunsView';
 import { PlaygroundView, type StreamingDraft } from './components/PlaygroundView';
+import { CommandPalette } from './components/CommandPalette';
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof Bot }> = [
   { id: 'agents', label: '我的 Agent', icon: Bot },
@@ -173,6 +175,18 @@ function WorkspaceApp() {
 
   const [section, setSection] = useState<NavSection>('agents');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const [loadingData, setLoadingData] = useState(false);
   const [agents, setAgents] = useState<AgentConfig[]>([]);
@@ -1421,7 +1435,19 @@ function WorkspaceApp() {
             </h1>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCmdOpen(true)}
+              aria-label="打开全局快速搜索"
+              className="inline-flex items-center gap-2 px-2.5 sm:px-3 py-1.5 text-xs text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-lg hover:text-slate-900 dark:hover:text-slate-100 hover:border-slate-300 dark:hover:border-slate-600 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Search className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">搜索</span>
+              <kbd className="hidden md:inline-block px-1.5 py-0.5 text-[10px] font-mono leading-none text-slate-500 dark:text-slate-400 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded">
+                ⌘K
+              </kbd>
+            </button>
             {section !== 'playground' && section !== 'workflows' && section !== 'evals' && (
               <button
                 type="button"
@@ -1577,6 +1603,25 @@ function WorkspaceApp() {
         onSave={handleSaveAgent}
         onCreateSnapshot={handleCreateSnapshot}
         onDeleteVersion={handleDeleteVersion}
+      />
+
+      <CommandPalette
+        open={cmdOpen}
+        onClose={() => setCmdOpen(false)}
+        isDark={isDark}
+        agents={agents}
+        workflows={workflows}
+        knowledgeDocs={knowledgeDocs}
+        evalSuites={evalSuites}
+        customTools={customTools}
+        onNavigate={(next) => {
+          setSection(next);
+          setMobileMenuOpen(false);
+        }}
+        onNewAgent={() => void openEditorForAgent(null)}
+        onToggleTheme={toggleTheme}
+        onChatWithAgent={handleOpenChatWithAgent}
+        onEditAgent={(agent) => void openEditorForAgent(agent)}
       />
 
       {toast && (

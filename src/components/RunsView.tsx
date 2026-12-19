@@ -10,7 +10,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { CheckCircle2, Search, Trash2, X, XCircle } from 'lucide-react';
+import { CheckCircle2, Download, Search, Trash2, X, XCircle } from 'lucide-react';
 import { RunLog } from '../types/agent';
 import { TOOL_NAME_MAP } from '../lib/toolsCatalog';
 import { getMillis } from '../lib/firestoreService';
@@ -163,6 +163,59 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
         hitRate: item.total > 0 ? Math.round((item.hits / item.total) * 100) : 0,
       }));
   }, [runs]);
+
+  const escapeCsvCell = (value: unknown): string => {
+    const str = String(value ?? '');
+    if (/[",\r\n]/.test(str)) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  };
+
+  const handleExportCsv = () => {
+    if (filtered.length === 0) return;
+    const headers = [
+      '时间',
+      'Agent/工作流',
+      '模型',
+      '状态',
+      '输入摘要',
+      '输出摘要',
+      '错误详情',
+      '工具调用数',
+      '调用工具',
+      '引用数',
+      '耗时(ms)',
+    ];
+    const rows = filtered.map((run) => [
+      formatDateTime(run),
+      run.agentName,
+      run.model,
+      run.status === 'success' ? '成功' : '失败',
+      run.promptPreview,
+      run.outputPreview,
+      run.errorMessage,
+      run.toolCallCount,
+      (run.toolsUsed || []).map((id) => TOOL_NAME_MAP[id] || id).join(' | '),
+      run.citationCount,
+      run.latencyMs,
+    ]);
+    const csvLines = [
+      headers.map(escapeCsvCell).join(','),
+      ...rows.map((r) => r.map(escapeCsvCell).join(',')),
+    ];
+    const blob = new Blob([`\uFEFF${csvLines.join('\r\n')}`], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `lingshu-runs-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
 
   return (
     <div className="p-6 lg:p-8 max-w-7xl mx-auto w-full space-y-6">
@@ -481,15 +534,27 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
           ))}
         </div>
 
-        <div className="relative w-full sm:w-72">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索 Agent 或输入摘要..."
-            className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-          />
+        <div className="flex items-center gap-2.5 w-full sm:w-auto">
+          <div className="relative flex-1 sm:w-72">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索 Agent 或输入摘要..."
+              className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+            />
+          </div>
+          <button
+            type="button"
+            disabled={filtered.length === 0}
+            onClick={handleExportCsv}
+            title="导出当前筛选结果（Excel 兼容 UTF-8 BOM）"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>导出 CSV</span>
+          </button>
         </div>
       </div>
 

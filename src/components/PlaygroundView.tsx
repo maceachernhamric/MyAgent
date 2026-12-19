@@ -6,6 +6,7 @@ import {
   Check,
   Copy,
   ExternalLink,
+  FileDown,
   FileText,
   FlaskConical,
   Image as ImageIcon,
@@ -431,6 +432,89 @@ export function PlaygroundView({
     } catch {
       // Clipboard unavailable in restricted context
     }
+  };
+
+  const handleExportMarkdown = () => {
+    if (!activeAgent || messages.length === 0) return;
+    const convTitle =
+      conversations.find((c) => c.id === activeConversationId)?.title ||
+      messages[0]?.content.slice(0, 40) ||
+      `${activeAgent.name} 对话记录`;
+    const exportedAt = new Intl.DateTimeFormat('zh-CN', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(new Date());
+
+    const lines: string[] = [
+      `# ${convTitle}`,
+      '',
+      `- **Agent**：${activeAgent.name}`,
+      `- **模型**：\`${activeAgent.model}\``,
+      `- **导出时间**：${exportedAt}`,
+      `- **消息轮次**：${messages.length} 条`,
+      '',
+      '---',
+      '',
+    ];
+
+    messages.forEach((msg) => {
+      const heading = msg.role === 'user' ? '### 用户' : `### ${activeAgent.name}`;
+      const metaParts: string[] = [];
+      if (msg.role === 'assistant' && msg.latencyMs > 0) {
+        metaParts.push(`${msg.latencyMs} ms`);
+      }
+      if (msg.role === 'assistant' && msg.model) {
+        metaParts.push(msg.model);
+      }
+      lines.push(metaParts.length > 0 ? `${heading}（${metaParts.join(' · ')}）` : heading);
+      lines.push('');
+
+      if (msg.attachments && msg.attachments.length > 0) {
+        const names = msg.attachments.map((a) => `\`${a.name}\``).join('、');
+        lines.push(`> 附件：${names}`);
+        lines.push('');
+      }
+
+      lines.push(msg.content || '（空消息）');
+      lines.push('');
+
+      if (msg.knowledgeCitations && msg.knowledgeCitations.length > 0) {
+        lines.push('**知识库引用：**');
+        msg.knowledgeCitations.forEach((kc) => {
+          lines.push(`- 《${kc.docTitle}》：${kc.content.replace(/\s+/g, ' ').trim()}`);
+        });
+        lines.push('');
+      }
+
+      if (msg.citations && msg.citations.length > 0) {
+        lines.push('**网页来源引用：**');
+        msg.citations.forEach((c) => {
+          lines.push(`- [${c.title || c.url}](${c.url})`);
+        });
+        lines.push('');
+      }
+
+      lines.push('---');
+      lines.push('');
+    });
+
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const safeName = `${activeAgent.name}-${new Date().toISOString().slice(0, 10)}`
+      .replace(/[\\/:*?"<>|\s]+/g, '-')
+      .slice(0, 64);
+    link.href = url;
+    link.download = `${safeName}.md`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
   };
 
   const appendFiles = async (files: File[]) => {
@@ -874,6 +958,16 @@ export function PlaygroundView({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={messages.length === 0}
+                onClick={handleExportMarkdown}
+                title="导出当前对话为 Markdown 文档"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+              >
+                <FileDown className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">导出 MD</span>
+              </button>
               <button
                 type="button"
                 onClick={() => onEditAgent(activeAgent)}

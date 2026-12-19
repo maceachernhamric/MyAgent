@@ -4,9 +4,11 @@ import {
   CheckCircle2,
   FileJson,
   GitCompare,
+  Loader2,
   Pencil,
   Play,
   Plus,
+  Sparkles,
   Square,
   Trash2,
   Upload,
@@ -102,8 +104,28 @@ export function EvalsView({
   const [liveResults, setLiveResults] = useState<EvalCaseResult[]>([]);
   const [activeEvalRunId, setActiveEvalRunId] = useState<string | null>(null);
   const [runError, setRunError] = useState('');
+  const [judgeMode, setJudgeMode] = useState<'hybrid' | 'ai' | 'keyword'>(() => {
+    try {
+      const saved = window.localStorage.getItem('lingshu-eval-judge-mode');
+      if (saved === 'hybrid' || saved === 'ai' || saved === 'keyword') return saved;
+    } catch {
+      // ignore storage issues
+    }
+    return 'hybrid';
+  });
+  const [rejudgingKey, setRejudgingKey] = useState<string | null>(null);
+  const [rejudgedOverrides, setRejudgedOverrides] = useState<Record<string, EvalCaseResult>>({});
   const abortRef = useRef<AbortController | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleJudgeModeChange = (next: 'hybrid' | 'ai' | 'keyword') => {
+    setJudgeMode(next);
+    try {
+      window.localStorage.setItem('lingshu-eval-judge-mode', next);
+    } catch {
+      // ignore storage issues
+    }
+  };
 
   const handleJsonFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -242,6 +264,56 @@ export function EvalsView({
   }, [comparison, compareFilter]);
 
   const displayedResults = running ? liveResults : inspectedRun?.results || [];
+
+  const handleRejudgeCase = async (runId: string, idx: number, row: EvalCaseResult) => {
+    const key = `${runId}:${row.caseId}:${idx}`;
+    if (rejudgingKey) return;
+    setRejudgingKey(key);
+    setRunError('');
+    try {
+      const res = await fetch('/api/eval/judge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: row.prompt,
+          actualOutput: row.actualOutput,
+          judgeCriteria: row.judgeCriteria,
+          expectedKeywords: row.expectedKeywords,
+          judgeMode: judgeMode === 'keyword' ? 'ai' : judgeMode,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        passed?: boolean;
+        score?: number;
+        reason?: string;
+        matchedKeywords?: string[];
+        missingKeywords?: string[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'AI 自动评分失败');
+      }
+      setRejudgedOverrides((prev) => ({
+        ...prev,
+        [key]: {
+          ...row,
+          passed: typeof data.passed === 'boolean' ? data.passed : row.passed,
+          score: typeof data.score === 'number' ? data.score : row.score,
+          reason: typeof data.reason === 'string' && data.reason ? data.reason : row.reason,
+          matchedKeywords: Array.isArray(data.matchedKeywords)
+            ? data.matchedKeywords
+            : row.matchedKeywords,
+          missingKeywords: Array.isArray(data.missingKeywords)
+            ? data.missingKeywords
+            : row.missingKeywords,
+        },
+      }));
+    } catch (err) {
+      setRunError(err instanceof Error ? err.message : 'AI 自动评分失败，请稍后重试。');
+    } finally {
+      setRejudgingKey(null);
+    }
+  };
 
   const openCreateSuite = () => {
     setEditingSuite(null);
@@ -416,6 +488,7 @@ export function EvalsView({
             customTools: attachedCustomTools,
           },
           cases: selectedSuite.cases,
+          judgeMode,
         },
         ({ event, data }) => {
           const payload = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
@@ -709,6 +782,22 @@ export function EvalsView({
                   <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                     共 {selectedSuite.cases.length} 条测试用例
                   </span>
+                  <div className="inline-flex items-center gap-1.5 pl-2 border-l border-slate-200 dark:border-slate-700">
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                    <select
+                      value={judgeMode}
+                      disabled={running}
+                      onChange={(e) =>
+                        handleJudgeModeChange(e.target.value as 'hybrid' | 'ai' | 'keyword')
+                      }
+                      aria-label="评分模式"
+                      className="px-2.5 py-1 text-xs bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-900 rounded-md text-indigo-800 dark:text-indigo-300 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                    >
+                      <option value="hybrid">AI 语义 + 关键词（推荐）</option>
+                      <option value="ai">仅 AI 语义评分（Judge）</option>
+                      <option value="keyword">仅关键词匹配</option>
+                    </select>
+                  </div>
                 </div>
 
                 {running ? (
@@ -1200,68 +1289,103 @@ export function EvalsView({
 
                 {displayedResults.length > 0 ? (
                   <div className="space-y-3">
-                    {displayedResults.map((res, idx) => (
-                      <div
-                        key={`${res.caseId}-${idx}`}
-                        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3"
-                      >
-                        <div className="flex items-start justify-between gap-4">
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2 text-xs">
-                              {res.passed ? (
-                                <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
-                                  <CheckCircle2 className="w-3.5 h-3.5" />
-                                  <span>通过</span>
+                    {displayedResults.map((rawRes, idx) => {
+                      const overrideKey = inspectedRun
+                        ? `${inspectedRun.id}:${rawRes.caseId}:${idx}`
+                        : '';
+                      const res = (overrideKey && rejudgedOverrides[overrideKey]) || rawRes;
+                      const isAiJudged =
+                        res.reason.includes('[AI Judge') || res.reason.includes('AI 语义');
+                      const isRejudging = Boolean(overrideKey && rejudgingKey === overrideKey);
+                      return (
+                        <div
+                          key={`${res.caseId}-${idx}`}
+                          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3"
+                        >
+                          <div className="flex items-start justify-between gap-4">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2 text-xs">
+                                {res.passed ? (
+                                  <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    <span>通过</span>
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 font-semibold text-red-700 dark:text-red-400">
+                                    <XCircle className="w-3.5 h-3.5" />
+                                    <span>未通过</span>
+                                  </span>
+                                )}
+                                <span className="text-slate-300 dark:text-slate-600">·</span>
+                                <span className="font-mono text-slate-600 dark:text-slate-300 tabular-nums">
+                                  得分 {res.score}
                                 </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1 font-semibold text-red-700 dark:text-red-400">
-                                  <XCircle className="w-3.5 h-3.5" />
-                                  <span>未通过</span>
+                                <span className="text-slate-300 dark:text-slate-600">·</span>
+                                <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                                  {res.latencyMs} ms
+                                </span>
+                                {isAiJudged && (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-900">
+                                    <Sparkles className="w-3 h-3" />
+                                    <span>AI 评分</span>
+                                  </span>
+                                )}
+                                {overrideKey && rejudgedOverrides[overrideKey] && (
+                                  <span className="text-[11px] text-amber-600 dark:text-amber-400">
+                                    已重评（未覆盖历史）
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-1.5 text-sm font-medium text-slate-900 dark:text-slate-100">
+                                {idx + 1}. {res.prompt}
+                              </p>
+                            </div>
+                            {!running && inspectedRun && res.actualOutput.trim() && (
+                              <button
+                                type="button"
+                                disabled={Boolean(rejudgingKey)}
+                                onClick={() => void handleRejudgeCase(inspectedRun.id, idx, rawRes)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-900 rounded-md hover:bg-indigo-100 dark:hover:bg-indigo-900/50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                              >
+                                {isRejudging ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Sparkles className="w-3 h-3" />
+                                )}
+                                <span>{isRejudging ? '评分中…' : 'AI 重评'}</span>
+                              </button>
+                            )}
+                          </div>
+
+                          <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                            <span className="font-medium text-slate-800 dark:text-slate-200">
+                              判分说明：
+                            </span>
+                            {res.reason}
+                          </p>
+
+                          {res.expectedKeywords.length > 0 && (
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              关键词命中：{res.matchedKeywords.length}/{res.expectedKeywords.length}
+                              {res.missingKeywords.length > 0 && (
+                                <span className="text-red-700 dark:text-red-400 ml-2">
+                                  缺失：{res.missingKeywords.join(' · ')}
                                 </span>
                               )}
-                              <span className="text-slate-300 dark:text-slate-600">·</span>
-                              <span className="font-mono text-slate-600 dark:text-slate-300 tabular-nums">
-                                得分 {res.score}
-                              </span>
-                              <span className="text-slate-300 dark:text-slate-600">·</span>
-                              <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                                {res.latencyMs} ms
-                              </span>
-                            </div>
-                            <p className="mt-1.5 text-sm font-medium text-slate-900 dark:text-slate-100">
-                              {idx + 1}. {res.prompt}
                             </p>
-                          </div>
+                          )}
+
+                          <details className="text-xs">
+                            <summary className="cursor-pointer text-blue-700 dark:text-blue-400 hover:underline select-none">
+                              查看 Agent 实际输出
+                            </summary>
+                            <pre className="mt-2 p-3 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 whitespace-pre-wrap break-words leading-relaxed font-sans max-h-64 overflow-y-auto">
+                              {res.actualOutput || res.errorMessage || '（无输出）'}
+                            </pre>
+                          </details>
                         </div>
-
-                        <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                          <span className="font-medium text-slate-800 dark:text-slate-200">
-                            判分说明：
-                          </span>
-                          {res.reason}
-                        </p>
-
-                        {res.expectedKeywords.length > 0 && (
-                          <p className="text-xs text-slate-500 dark:text-slate-400">
-                            关键词命中：{res.matchedKeywords.length}/{res.expectedKeywords.length}
-                            {res.missingKeywords.length > 0 && (
-                              <span className="text-red-700 dark:text-red-400 ml-2">
-                                缺失：{res.missingKeywords.join(' · ')}
-                              </span>
-                            )}
-                          </p>
-                        )}
-
-                        <details className="text-xs">
-                          <summary className="cursor-pointer text-blue-700 dark:text-blue-400 hover:underline select-none">
-                            查看 Agent 实际输出
-                          </summary>
-                          <pre className="mt-2 p-3 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 whitespace-pre-wrap break-words leading-relaxed font-sans max-h-64 overflow-y-auto">
-                            {res.actualOutput || res.errorMessage || '（无输出）'}
-                          </pre>
-                        </details>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 ) : (
                   <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900 overflow-hidden">
