@@ -869,6 +869,20 @@ export function WorkflowCanvas({
                 >
                   <path d="M 0 1 L 9 5 L 0 9 z" className="fill-slate-300 dark:fill-slate-700" />
                 </marker>
+                <filter
+                  id="edge-glow"
+                  filterUnits="userSpaceOnUse"
+                  x={-60}
+                  y={-60}
+                  width={worldSize.width + 120}
+                  height={worldSize.height + 120}
+                >
+                  <feGaussianBlur stdDeviation="2.8" result="blur" />
+                  <feMerge>
+                    <feMergeNode in="blur" />
+                    <feMergeNode in="SourceGraphic" />
+                  </feMerge>
+                </filter>
               </defs>
 
               {edges.map((edge) => {
@@ -887,6 +901,13 @@ export function WorkflowCanvas({
                 const isAi = edge.conditionType === 'ai_condition';
                 const isConditional = edge.conditionType !== 'always';
                 const fromRuntime = runtimeByStepId.get(edge.fromStepId);
+                const toRuntime = runtimeByStepId.get(edge.toStepId);
+
+                const isActiveFlow =
+                  runStatus !== 'skipped' &&
+                  ((fromRuntime?.status === 'running') ||
+                    (runStatus === 'matched' && (toRuntime?.status === 'running' || running)));
+                const isMatchedTrace = !isActiveFlow && runStatus === 'matched';
 
                 let strokeClass = 'stroke-slate-400 dark:stroke-slate-500';
                 let markerUrl = 'url(#arrow-default)';
@@ -915,6 +936,26 @@ export function WorkflowCanvas({
                   strokeDash = '7 4';
                 }
 
+                // Semantic color for luminous stream & traveling particles
+                const flowHex =
+                  runStatus === 'matched'
+                    ? '#10b981'
+                    : isAi
+                      ? '#8b5cf6'
+                      : isConditional
+                        ? '#f59e0b'
+                        : '#3b82f6';
+                const flowCoreHex =
+                  runStatus === 'matched'
+                    ? '#d1fae5'
+                    : isAi
+                      ? '#ede9fe'
+                      : isConditional
+                        ? '#fef3c7'
+                        : '#dbeafe';
+
+                const activeOffsets = ['0s', '0.55s', '1.1s'];
+
                 return (
                   <g key={edge.id}>
                     {/* Wide invisible click hitbox */}
@@ -931,16 +972,102 @@ export function WorkflowCanvas({
                         setInspectorOpen(true);
                       }}
                     />
+
+                    {/* Soft under-glow halo during active execution */}
+                    {isActiveFlow && (
+                      <path
+                        d={path}
+                        fill="none"
+                        stroke={flowHex}
+                        strokeWidth={6}
+                        strokeOpacity={0.22}
+                        strokeLinecap="round"
+                        filter="url(#edge-glow)"
+                      />
+                    )}
+
+                    {/* Primary structural edge stroke */}
                     <path
                       d={path}
                       fill="none"
                       strokeWidth={strokeWidth}
                       strokeDasharray={strokeDash}
                       markerEnd={markerUrl}
-                      className={`transition-colors ${strokeClass} ${
-                        fromRuntime?.status === 'running' ? 'animate-pulse' : ''
-                      }`}
+                      className={`transition-colors ${strokeClass}`}
                     />
+
+                    {/* Luminous comet light streak */}
+                    {isActiveFlow && (
+                      <path
+                        d={path}
+                        pathLength={100}
+                        fill="none"
+                        stroke={flowHex}
+                        strokeWidth={3}
+                        strokeLinecap="round"
+                        strokeDasharray="16 84"
+                        filter="url(#edge-glow)"
+                        className="wf-edge-stream"
+                      />
+                    )}
+
+                    {/* Subtle flowing shimmer for completed matched route */}
+                    {isMatchedTrace && (
+                      <path
+                        d={path}
+                        pathLength={100}
+                        fill="none"
+                        stroke={flowHex}
+                        strokeWidth={2.2}
+                        strokeLinecap="round"
+                        strokeDasharray="10 90"
+                        strokeOpacity={0.65}
+                        className="wf-edge-stream-slow"
+                      />
+                    )}
+
+                    {/* Dynamic glowing light particles riding the Bezier curve */}
+                    {isActiveFlow &&
+                      activeOffsets.map((offset, pIdx) => (
+                        <g key={`${edge.id}-p-${pIdx}`} filter="url(#edge-glow)">
+                          <circle r={5.5} fill={flowHex} fillOpacity={0.35}>
+                            <animateMotion
+                              dur="1.65s"
+                              begin={offset}
+                              repeatCount="indefinite"
+                              path={path}
+                            />
+                          </circle>
+                          <circle r={2.8} fill={flowCoreHex}>
+                            <animateMotion
+                              dur="1.65s"
+                              begin={offset}
+                              repeatCount="indefinite"
+                              path={path}
+                            />
+                          </circle>
+                        </g>
+                      ))}
+
+                    {/* Gentle single trace particle on matched path after completion */}
+                    {isMatchedTrace && (
+                      <g filter="url(#edge-glow)">
+                        <circle r={4} fill={flowHex} fillOpacity={0.28}>
+                          <animateMotion
+                            dur="2.8s"
+                            repeatCount="indefinite"
+                            path={path}
+                          />
+                        </circle>
+                        <circle r={2} fill={flowCoreHex}>
+                          <animateMotion
+                            dur="2.8s"
+                            repeatCount="indefinite"
+                            path={path}
+                          />
+                        </circle>
+                      </g>
+                    )}
                   </g>
                 );
               })}

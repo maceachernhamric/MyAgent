@@ -244,3 +244,29 @@
 .dark .agent-markdown hr {
   border-top-color: #334155;
 }
+
+/* Workflow canvas live edge energy flow animation */
+@keyframes edge-flow-dash {
+  from {
+    stroke-dashoffset: 100;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.wf-edge-stream {
+  animation: edge-flow-dash 1.25s linear infinite;
+}
+
+.wf-edge-stream-slow {
+  animation: edge-flow-dash 2.6s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wf-edge-stream,
+  .wf-edge-stream-slow {
+    animation: none;
+  }
+}
+
