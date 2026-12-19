@@ -183,6 +183,8 @@ export function PlaygroundView({
   const [jsonSchema, setJsonSchema] = useState('');
   const [compressOpen, setCompressOpen] = useState(false);
   const [compressionState, setCompressionState] = useState<ContextCompressionState | null>(null);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
   const [selectedMsgId, setSelectedMsgId] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
@@ -782,6 +784,89 @@ export function PlaygroundView({
           }
         : null,
     });
+  };
+
+  const slashQueryMatch = !slashDismissed ? input.match(/^\/([^\s]*)$/) : null;
+  const slashQuery = slashQueryMatch ? slashQueryMatch[1].toLowerCase() : null;
+  const slashCommands = useMemo(() => {
+    const items = [
+      {
+        cmd: '/tpl',
+        alias: ['template', '模板'],
+        label: '变量模板库',
+        desc: '表单化填充常用提示词模板',
+        disabled: sending,
+        run: () => setTemplateOpen(true),
+      },
+      {
+        cmd: '/json',
+        alias: ['schema', '结构化'],
+        label: jsonMode ? '关闭 JSON 模式' : '开启 JSON 模式',
+        desc: '切换强制结构化 JSON 输出与校验',
+        disabled: sending,
+        run: () => {
+          const next = !jsonMode;
+          setJsonMode(next);
+          setJsonSchemaOpen(next);
+        },
+      },
+      {
+        cmd: '/compress',
+        alias: ['summary', '压缩'],
+        label: '上下文压缩',
+        desc: `将早期对话压缩为摘要（当前约 ${formatTokenCount(estContextTokens)} Token）`,
+        disabled: messages.length === 0,
+        run: () => setCompressOpen(true),
+      },
+      {
+        cmd: '/arena',
+        alias: ['compare', '对比'],
+        label: 'Arena 双模型对比',
+        desc: '并排比较两个 Agent 或模型回答',
+        disabled: false,
+        run: () => setArenaMode(true),
+      },
+      {
+        cmd: '/export',
+        alias: ['md', '导出'],
+        label: '导出 Markdown',
+        desc: '下载当前会话为 .md 文档',
+        disabled: messages.length === 0,
+        run: () => handleExportMarkdown(),
+      },
+      {
+        cmd: '/new',
+        alias: ['reset', '新建'],
+        label: '新建会话',
+        desc: '开启全新的多轮调试对话',
+        disabled: sending,
+        run: () => onNewConversation(),
+      },
+      {
+        cmd: '/clear',
+        alias: ['清空'],
+        label: '清空输入框',
+        desc: '移除当前输入的草稿文本',
+        disabled: false,
+        run: () => setInput(''),
+      },
+    ];
+    if (slashQuery === null) return [];
+    if (!slashQuery) return items;
+    return items.filter(
+      (it) =>
+        it.cmd.slice(1).includes(slashQuery) ||
+        it.label.toLowerCase().includes(slashQuery) ||
+        it.alias.some((a) => a.toLowerCase().includes(slashQuery))
+    );
+  }, [slashQuery, sending, jsonMode, estContextTokens, messages.length, onNewConversation]);
+
+  const executeSlashItem = (item: (typeof slashCommands)[number]) => {
+    if (item.disabled) return;
+    setInput('');
+    setSlashDismissed(false);
+    setSlashIndex(0);
+    item.run();
   };
 
   const handleConfirmEdit = async (messageId: string) => {
@@ -1789,20 +1874,93 @@ export function PlaygroundView({
                 <FileJson className="w-4 h-4" />
                 <span className="hidden sm:inline">JSON</span>
               </button>
-              <textarea
-                rows={2}
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onPaste={handlePaste}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
-                    void handleSubmit(e);
-                  }
-                }}
-                placeholder="输入问题，或粘贴/拖拽图片、PDF、文本文件（Enter 发送）"
-                className="flex-1 px-3.5 py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-none"
-              />
+              <div className="relative flex-1 min-w-0">
+                {slashQuery !== null && slashCommands.length > 0 && (
+                  <div
+                    role="listbox"
+                    aria-label="斜杠快捷指令"
+                    className="absolute bottom-full left-0 right-0 mb-2 z-30 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-lg overflow-hidden"
+                  >
+                    <div className="px-3 py-1.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>快捷斜杠指令</span>
+                      <span className="font-mono">↑↓ 选择 · Enter 执行 · Esc 关闭</span>
+                    </div>
+                    <div className="max-h-60 overflow-y-auto py-1">
+                      {slashCommands.map((item, idx) => {
+                        const active = idx === slashIndex % slashCommands.length;
+                        return (
+                          <button
+                            key={item.cmd}
+                            type="button"
+                            disabled={item.disabled}
+                            onMouseEnter={() => setSlashIndex(idx)}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              executeSlashItem(item);
+                            }}
+                            className={`w-full px-3 py-2 flex items-center justify-between gap-3 text-left text-xs transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                              active
+                                ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-900 dark:text-blue-200'
+                                : 'text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span className="font-mono font-semibold text-blue-700 dark:text-blue-400 shrink-0">
+                                {item.cmd}
+                              </span>
+                              <span className="font-medium shrink-0">{item.label}</span>
+                            </div>
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              {item.desc}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                <textarea
+                  rows={2}
+                  value={input}
+                  onChange={(e) => {
+                    setInput(e.target.value);
+                    setSlashDismissed(false);
+                    setSlashIndex(0);
+                  }}
+                  onPaste={handlePaste}
+                  onKeyDown={(e) => {
+                    if (slashQuery !== null && slashCommands.length > 0) {
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setSlashIndex((i) => (i + 1) % slashCommands.length);
+                        return;
+                      }
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setSlashIndex((i) => (i - 1 + slashCommands.length) % slashCommands.length);
+                        return;
+                      }
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setSlashDismissed(true);
+                        return;
+                      }
+                      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+                        e.preventDefault();
+                        const pick = slashCommands[slashIndex % slashCommands.length];
+                        if (pick && !pick.disabled) executeSlashItem(pick);
+                        return;
+                      }
+                    }
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleSubmit(e);
+                    }
+                  }}
+                  placeholder="输入问题，输入 / 呼出快捷指令（Enter 发送）"
+                  className="w-full px-3.5 py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-none"
+                />
+              </div>
               {sending ? (
                 <button
                   type="button"

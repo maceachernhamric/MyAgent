@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Globe, Layers, Plus, Search, Trash2, Upload } from 'lucide-react';
-import { AgentConfig, KnowledgeDoc } from '../types/agent';
+import { ChevronDown, ChevronUp, Globe, Layers, Plus, Search, Sparkles, Trash2, Upload } from 'lucide-react';
+import { AgentConfig, EvalSuite, EvalSuiteDraftInput, KnowledgeDoc } from '../types/agent';
 import { KNOWLEDGE_PRESET_CATEGORIES, LIMITS } from '../lib/toolsCatalog';
 import { chunkKnowledgeDocs, highlightSegments, retrieveRelevantChunks } from '../lib/kbRetrieval';
 import {
@@ -8,14 +8,19 @@ import {
   saveWorkspaceSettings,
   subscribeWorkspaceSettings,
 } from '../lib/workspaceSettings';
+import { KnowledgeEvalGenModal } from './KnowledgeEvalGenModal';
 
 interface KnowledgeViewProps {
   docs: KnowledgeDoc[];
   agents: AgentConfig[];
+  evalSuites?: EvalSuite[];
   loading: boolean;
   onCreate: (input: { title: string; category: string; content: string }) => Promise<KnowledgeDoc>;
   onUpdate: (docId: string, input: { title: string; category: string; content: string }) => Promise<void>;
   onDelete: (docId: string) => Promise<void>;
+  onCreateEvalSuite?: (input: EvalSuiteDraftInput) => Promise<EvalSuite>;
+  onUpdateEvalSuite?: (suiteId: string, input: EvalSuiteDraftInput) => Promise<void>;
+  onGoToEvals?: () => void;
 }
 
 const ACCEPTED_EXT = '.txt,.md,.markdown,.json,.csv,.pdf';
@@ -23,10 +28,14 @@ const ACCEPTED_EXT = '.txt,.md,.markdown,.json,.csv,.pdf';
 export function KnowledgeView({
   docs,
   agents,
+  evalSuites = [],
   loading,
   onCreate,
   onUpdate,
   onDelete,
+  onCreateEvalSuite,
+  onUpdateEvalSuite,
+  onGoToEvals,
 }: KnowledgeViewProps) {
   const [search, setSearch] = useState('');
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
@@ -53,6 +62,7 @@ export function KnowledgeView({
   const [chunkSize, setChunkSize] = useState<number>(() => loadWorkspaceSettings().kbChunkSize);
   const [chunkOverlap, setChunkOverlap] = useState<number>(() => loadWorkspaceSettings().kbChunkOverlap);
   const [editorMode, setEditorMode] = useState<'edit' | 'chunks'>('edit');
+  const [evalGenOpen, setEvalGenOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -787,6 +797,18 @@ export function KnowledgeView({
               </h3>
               {!creating && selectedId && (
                 <div className="flex items-center gap-2">
+                  {onCreateEvalSuite && onUpdateEvalSuite && (
+                    <button
+                      type="button"
+                      disabled={!content.trim()}
+                      onClick={() => setEvalGenOpen(true)}
+                      title="基于当前文档内容一键生成测试问答并写入评测集"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 rounded-md hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:opacity-40 transition-colors whitespace-nowrap"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>生成评测问答</span>
+                    </button>
+                  )}
                   {confirmDelete ? (
                     <>
                       <button
@@ -1053,6 +1075,20 @@ export function KnowledgeView({
           </form>
         )}
       </div>
+
+      {onCreateEvalSuite && onUpdateEvalSuite && (
+        <KnowledgeEvalGenModal
+          key={`${selectedId || 'new'}-${evalGenOpen ? 'open' : 'closed'}`}
+          open={evalGenOpen}
+          onClose={() => setEvalGenOpen(false)}
+          docTitle={title}
+          docContent={content}
+          evalSuites={evalSuites}
+          onCreateSuite={onCreateEvalSuite}
+          onUpdateSuite={onUpdateEvalSuite}
+          onGoToEvals={onGoToEvals}
+        />
+      )}
     </div>
   );
 }

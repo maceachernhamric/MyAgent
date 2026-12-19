@@ -4,6 +4,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  FileDown,
   FileJson,
   GitCompare,
   Loader2,
@@ -64,6 +65,71 @@ function formatTime(ts?: { toMillis?: () => number; seconds?: number }): string 
     minute: '2-digit',
     hour12: false,
   }).format(new Date(ms));
+}
+
+function downloadEvalReportMarkdown(run: EvalRun, suite?: EvalSuite | null) {
+  const failedCount = Math.max(0, run.totalCases - run.passedCases);
+  const lines: string[] = [
+    `# 评测报告 · ${run.suiteName || suite?.name || '回归评测'}`,
+    '',
+    `- **评测 Agent**：${run.agentName}`,
+    `- **使用模型**：${run.model}`,
+    `- **评测时间**：${formatTime(run.createdAt)}`,
+    `- **汇总结果**：共 ${run.totalCases} 条 · 通过 ${run.passedCases} · 未通过 ${failedCount} · **通过率 ${run.passRate}%** · 平均耗时 ${run.avgLatencyMs} ms`,
+    '',
+    '## 汇总表',
+    '',
+    '| # | 状态 | 分数 | 耗时 (ms) | 测试问题预览 |',
+    '|---|------|------|-----------|--------------|',
+    ...run.results.map((r, i) => {
+      const preview = r.prompt.replace(/\|/g, '\\|').replace(/\s+/g, ' ').slice(0, 48);
+      return `| ${i + 1} | ${r.passed ? 'PASS' : 'FAIL'} | ${r.score} | ${r.latencyMs} | ${preview} |`;
+    }),
+    '',
+    '## 逐条评测明细',
+    '',
+  ];
+
+  run.results.forEach((r, i) => {
+    lines.push(`### ${i + 1}. [${r.passed ? '通过' : '未通过'} · ${r.score} 分] ${r.prompt.replace(/\s+/g, ' ').slice(0, 60)}`);
+    lines.push('');
+    lines.push(`**问题**：${r.prompt}`);
+    lines.push('');
+    if (r.expectedKeywords.length > 0) {
+      lines.push(`- **期望关键词**：${r.expectedKeywords.join('、')}`);
+      lines.push(`- **命中关键词**：${r.matchedKeywords.length > 0 ? r.matchedKeywords.join('、') : '无'}`);
+      if (r.missingKeywords.length > 0) {
+        lines.push(`- **缺失关键词**：${r.missingKeywords.join('、')}`);
+      }
+    }
+    if (r.judgeCriteria) {
+      lines.push(`- **评分标准**：${r.judgeCriteria}`);
+    }
+    lines.push(`- **判分理由**：${r.reason || '—'}`);
+    lines.push(`- **耗时**：${r.latencyMs} ms`);
+    if (r.errorMessage) {
+      lines.push(`- **错误信息**：${r.errorMessage}`);
+    }
+    lines.push('');
+    lines.push('**模型输出**：');
+    lines.push('');
+    lines.push('```text');
+    lines.push(r.actualOutput || '（无输出）');
+    lines.push('```');
+    lines.push('');
+  });
+
+  const md = lines.join('\n');
+  const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const safeName = (run.suiteName || 'eval-report').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40);
+  a.href = url;
+  a.download = `${safeName}_${run.passRate}pct.md`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }
 
 export function EvalsView({
@@ -1370,6 +1436,15 @@ export function EvalsView({
                   </h3>
                   {!running && inspectedRun && (
                     <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => downloadEvalReportMarkdown(inspectedRun, selectedSuite)}
+                        title="将当前评测结果导出为 Markdown 归档报告"
+                        className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                      >
+                        <FileDown className="w-3.5 h-3.5" />
+                        <span>导出 MD 报告</span>
+                      </button>
                       <button
                         type="button"
                         disabled={diagnosing || inspectedRun.results.length === 0}

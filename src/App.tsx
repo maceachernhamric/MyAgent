@@ -1778,10 +1778,14 @@ function WorkspaceApp() {
             <KnowledgeView
               docs={knowledgeDocs}
               agents={agents}
+              evalSuites={evalSuites}
               loading={loadingData}
               onCreate={handleCreateKnowledge}
               onUpdate={handleUpdateKnowledge}
               onDelete={handleDeleteKnowledge}
+              onCreateEvalSuite={handleCreateEvalSuite}
+              onUpdateEvalSuite={handleUpdateEvalSuite}
+              onGoToEvals={() => setSection('evals')}
             />
           )}
 

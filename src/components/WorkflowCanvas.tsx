@@ -16,6 +16,7 @@ import {
   LayoutTemplate,
   Loader2,
   Magnet,
+  Map as MapIcon,
   Maximize2,
   Minimize2,
   Minus,
@@ -225,6 +226,21 @@ export function WorkflowCanvas({
       return false;
     }
   });
+  const [minimapOpen, setMinimapOpen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('lingshu-canvas-minimap') !== '0';
+    } catch {
+      return true;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('lingshu-canvas-minimap', minimapOpen ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [minimapOpen]);
 
   useEffect(() => {
     try {
@@ -1964,7 +1980,174 @@ export function WorkflowCanvas({
               <Magnet className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">吸附</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setMinimapOpen((v) => !v)}
+              aria-label={minimapOpen ? '隐藏小地图导航' : '显示小地图导航'}
+              title={minimapOpen ? '隐藏小地图导航' : '显示小地图导航'}
+              className={`inline-flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
+                minimapOpen
+                  ? 'text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/70'
+                  : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <MapIcon className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">小地图</span>
+            </button>
           </div>
+
+          {/* Interactive Minimap (Bottom-Right) */}
+          {minimapOpen && steps.length > 0 && (() => {
+            const MAP_W = 168;
+            const MAP_H = 104;
+            let minX = Infinity;
+            let minY = Infinity;
+            let maxX = -Infinity;
+            let maxY = -Infinity;
+            for (const s of steps) {
+              const sx = s.x ?? 48;
+              const sy = s.y ?? 48;
+              if (sx < minX) minX = sx;
+              if (sy < minY) minY = sy;
+              if (sx + NODE_WIDTH > maxX) maxX = sx + NODE_WIDTH;
+              if (sy + NODE_HEIGHT > maxY) maxY = sy + NODE_HEIGHT;
+            }
+            const pad = 120;
+            const worldX = minX - pad;
+            const worldY = minY - pad;
+            const worldW = Math.max(600, maxX - minX + pad * 2);
+            const worldH = Math.max(360, maxY - minY + pad * 2);
+            const scale = Math.min(MAP_W / worldW, MAP_H / worldH);
+            const offsetX = (MAP_W - worldW * scale) / 2;
+            const offsetY = (MAP_H - worldH * scale) / 2;
+            const toMapX = (wx: number) => offsetX + (wx - worldX) * scale;
+            const toMapY = (wy: number) => offsetY + (wy - worldY) * scale;
+
+            const vw = viewportRef.current?.clientWidth || 720;
+            const vh = viewportRef.current?.clientHeight || 480;
+            const vxWorld = -pan.x / zoom;
+            const vyWorld = -pan.y / zoom;
+            const vwWorld = vw / zoom;
+            const vhWorld = vh / zoom;
+
+            const panToMapPoint = (clientX: number, clientY: number, svgEl: SVGSVGElement) => {
+              const rect = svgEl.getBoundingClientRect();
+              const mx = clientX - rect.left;
+              const my = clientY - rect.top;
+              const wx = worldX + (mx - offsetX) / scale;
+              const wy = worldY + (my - offsetY) / scale;
+              setPan({
+                x: Math.round(vw / 2 - wx * zoom),
+                y: Math.round(vh / 2 - wy * zoom),
+              });
+            };
+
+            const focusNode = (step: WorkflowStep) => {
+              const sx = (step.x ?? 48) + NODE_WIDTH / 2;
+              const sy = (step.y ?? 48) + NODE_HEIGHT / 2;
+              setPan({
+                x: Math.round(vw / 2 - sx * zoom),
+                y: Math.round(vh / 2 - sy * zoom),
+              });
+              setSelectedNodeId(step.id);
+              setSelectedEdgeId(null);
+            };
+
+            return (
+              <div
+                onMouseDown={(e) => e.stopPropagation()}
+                className="hidden sm:block absolute bottom-3 right-3 z-20 rounded-xl bg-white/92 dark:bg-slate-900/92 backdrop-blur-sm border border-slate-200 dark:border-slate-700 shadow-sm p-1.5"
+              >
+                <div className="flex items-center justify-between px-1 pb-1 text-[10px] text-slate-500 dark:text-slate-400">
+                  <span>导航小地图（点击节点定位）</span>
+                  <span className="font-mono tabular-nums">{steps.length}</span>
+                </div>
+                <svg
+                  width={MAP_W}
+                  height={MAP_H}
+                  className="rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-100 dark:border-slate-800 cursor-crosshair block"
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    const svg = e.currentTarget;
+                    panToMapPoint(e.clientX, e.clientY, svg);
+                    const onMove = (me: MouseEvent) => panToMapPoint(me.clientX, me.clientY, svg);
+                    const onUp = () => {
+                      window.removeEventListener('mousemove', onMove);
+                      window.removeEventListener('mouseup', onUp);
+                    };
+                    window.addEventListener('mousemove', onMove);
+                    window.addEventListener('mouseup', onUp);
+                  }}
+                >
+                  {edges.map((ed) => {
+                    const from = steps.find((s) => s.id === ed.fromStepId);
+                    const to = steps.find((s) => s.id === ed.toStepId);
+                    if (!from || !to) return null;
+                    return (
+                      <line
+                        key={ed.id}
+                        x1={toMapX((from.x ?? 48) + NODE_WIDTH)}
+                        y1={toMapY((from.y ?? 48) + NODE_HEIGHT / 2)}
+                        x2={toMapX(to.x ?? 48)}
+                        y2={toMapY((to.y ?? 48) + NODE_HEIGHT / 2)}
+                        stroke="currentColor"
+                        className="text-slate-300 dark:text-slate-600"
+                        strokeWidth={1}
+                      />
+                    );
+                  })}
+                  {steps.map((s) => {
+                    const rt = runtimeByStepId.get(s.id);
+                    const isSel = selectedNodeId === s.id;
+                    const fill =
+                      rt?.status === 'done'
+                        ? '#10b981'
+                        : rt?.status === 'running'
+                          ? '#3b82f6'
+                          : rt?.status === 'error'
+                            ? '#ef4444'
+                            : rt?.status === 'skipped'
+                              ? '#94a3b8'
+                              : '#64748b';
+                    return (
+                      <rect
+                        key={s.id}
+                        x={toMapX(s.x ?? 48)}
+                        y={toMapY(s.y ?? 48)}
+                        width={Math.max(8, NODE_WIDTH * scale)}
+                        height={Math.max(5, NODE_HEIGHT * scale)}
+                        rx={2}
+                        fill={fill}
+                        fillOpacity={isSel ? 1 : 0.72}
+                        stroke={isSel ? '#1d4ed8' : 'none'}
+                        strokeWidth={isSel ? 1.5 : 0}
+                        className="cursor-pointer"
+                        onMouseDown={(e) => {
+                          e.stopPropagation();
+                          focusNode(s);
+                        }}
+                      >
+                        <title>{s.label || '未命名节点'}</title>
+                      </rect>
+                    );
+                  })}
+                  <rect
+                    x={toMapX(vxWorld)}
+                    y={toMapY(vyWorld)}
+                    width={Math.max(12, vwWorld * scale)}
+                    height={Math.max(10, vhWorld * scale)}
+                    rx={2}
+                    fill="#3b82f6"
+                    fillOpacity={0.12}
+                    stroke="#2563eb"
+                    strokeWidth={1}
+                    pointerEvents="none"
+                  />
+                </svg>
+              </div>
+            );
+          })()}
         </div>
 
         {/* Right-side Property Inspector */}
