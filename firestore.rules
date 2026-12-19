@@ -1,0 +1,521 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Global Security Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAllowedTools(tools) {
+      return tools is list &&
+        tools.size() <= 10 &&
+        tools.hasOnly([
+          'google_search',
+          'url_context',
+          'calculate_expression',
+          'get_current_datetime',
+          'analyze_text_stats',
+          'format_json_schema'
+        ]);
+    }
+
+    function isBoundedStringList(items, maxLen) {
+      return items is list &&
+        items.size() <= maxLen &&
+        (items.size() == 0 || items[0] is string);
+    }
+
+    // 3. Entity Validation Blueprints (called on BOTH create and update)
+    function isValidUser(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'photoURL', 'seededTemplates', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'seededTemplates', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == userId && data.uid == request.auth.uid && isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.photoURL is string && data.photoURL.size() <= 500 &&
+        data.seededTemplates is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAgent(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'description', 'category', 'avatarKey',
+          'model', 'thinkingLevel', 'systemInstruction',
+          'enabledTools', 'knowledgeIds', 'starterPrompts',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'name', 'description', 'category', 'avatarKey',
+          'model', 'thinkingLevel', 'systemInstruction',
+          'enabledTools', 'customToolIds', 'knowledgeIds', 'starterPrompts',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.description is string && data.description.size() <= 300 &&
+        data.category in ['research', 'engineering', 'product', 'writing', 'data', 'custom'] &&
+        data.avatarKey is string && data.avatarKey.size() <= 200 &&
+        data.model in ['gemini-helium', 'gemini-3.5-flash-lite'] &&
+        data.thinkingLevel in ['minimal', 'low', 'medium', 'high'] &&
+        data.systemInstruction is string && data.systemInstruction.size() <= 8000 &&
+        isAllowedTools(data.enabledTools) &&
+        (!('customToolIds' in data) || isBoundedStringList(data.customToolIds, 10)) &&
+        isBoundedStringList(data.knowledgeIds, 20) &&
+        isBoundedStringList(data.starterPrompts, 6) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAgentVersion(data, agentId) {
+      return data.keys().hasAll([
+          'ownerId', 'agentId', 'versionNumber', 'note',
+          'systemInstruction', 'model', 'thinkingLevel', 'enabledTools', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'agentId', 'versionNumber', 'note',
+          'systemInstruction', 'model', 'thinkingLevel', 'enabledTools', 'customToolIds', 'createdAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
+        data.agentId is string && data.agentId == agentId && isValidId(data.agentId) &&
+        data.versionNumber is number && data.versionNumber >= 1 && data.versionNumber <= 10000 &&
+        data.note is string && data.note.size() <= 200 &&
+        data.systemInstruction is string && data.systemInstruction.size() <= 8000 &&
+        data.model in ['gemini-helium', 'gemini-3.5-flash-lite'] &&
+        data.thinkingLevel in ['minimal', 'low', 'medium', 'high'] &&
+        isAllowedTools(data.enabledTools) &&
+        (!('customToolIds' in data) || isBoundedStringList(data.customToolIds, 10)) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidWorkflow(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'description', 'steps', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'name', 'description', 'steps', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.description is string && data.description.size() <= 300 &&
+        data.steps is list && data.steps.size() >= 1 && data.steps.size() <= 8 &&
+        data.steps[0] is map &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidKnowledge(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'category', 'content', 'charCount', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'title', 'category', 'content', 'charCount', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 40 &&
+        data.content is string && data.content.size() >= 1 && data.content.size() <= 20000 &&
+        data.charCount is number && data.charCount >= 0 && data.charCount <= 20000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data) {
+      return data.keys().hasAll(['ownerId', 'agentId', 'agentName', 'title', 'messageCount', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'agentId', 'agentName', 'title', 'messageCount', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
+        data.agentId is string && isValidId(data.agentId) &&
+        data.agentName is string && data.agentName.size() >= 1 && data.agentName.size() <= 80 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.messageCount is number && data.messageCount >= 0 && data.messageCount <= 1000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMessage(data) {
+      return data.keys().hasAll(['ownerId', 'role', 'content', 'model', 'latencyMs', 'citations', 'traceSteps', 'createdAt']) &&
+        data.keys().hasOnly(['ownerId', 'role', 'content', 'model', 'latencyMs', 'citations', 'traceSteps', 'knowledgeCitations', 'createdAt']) &&
+        data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
+        data.role in ['user', 'assistant'] &&
+        data.content is string && data.content.size() <= 30000 &&
+        data.model is string && data.model.size() <= 60 &&
+        data.latencyMs is number && data.latencyMs >= 0 && data.latencyMs <= 600000 &&
+        data.citations is list && data.citations.size() <= 20 && (data.citations.size() == 0 || data.citations[0] is map) &&
+        data.traceSteps is list && data.traceSteps.size() <= 40 && (data.traceSteps.size() == 0 || data.traceSteps[0] is map) &&
+        (!('knowledgeCitations' in data) || (data.knowledgeCitations is list && data.knowledgeCitations.size() <= 12 && (data.knowledgeCitations.size() == 0 || data.knowledgeCitations[0] is map))) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidRun(data) {
+      return data.keys().hasAll([
+          'ownerId', 'agentId', 'agentName', 'model', 'status',
+          'promptPreview', 'outputPreview', 'errorMessage',
+          'toolsUsed', 'toolCallCount', 'citationCount', 'latencyMs', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'agentId', 'agentName', 'model', 'status',
+          'promptPreview', 'outputPreview', 'errorMessage',
+          'toolsUsed', 'toolCallCount', 'citationCount', 'latencyMs', 'createdAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
+        data.agentId is string && isValidId(data.agentId) &&
+        data.agentName is string && data.agentName.size() >= 1 && data.agentName.size() <= 80 &&
+        data.model is string && data.model.size() <= 60 &&
+        data.status in ['success', 'error'] &&
+        data.promptPreview is string && data.promptPreview.size() <= 300 &&
+        data.outputPreview is string && data.outputPreview.size() <= 500 &&
+        data.errorMessage is string && data.errorMessage.size() <= 500 &&
+        data.toolsUsed is list && data.toolsUsed.size() <= 12 && (data.toolsUsed.size() == 0 || data.toolsUsed[0] is string) &&
+        data.toolCallCount is number && data.toolCallCount >= 0 && data.toolCallCount <= 100 &&
+        data.citationCount is number && data.citationCount >= 0 && data.citationCount <= 50 &&
+        data.latencyMs is number && data.latencyMs >= 0 && data.latencyMs <= 600000 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidEvalSuite(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'description', 'cases', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'name', 'description', 'cases', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.description is string && data.description.size() <= 300 &&
+        data.cases is list && data.cases.size() <= 25 &&
+        (data.cases.size() == 0 || data.cases[0] is map) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEvalRun(data) {
+      return data.keys().hasAll([
+          'ownerId', 'suiteId', 'suiteName', 'agentId', 'agentName',
+          'model', 'totalCases', 'passedCases', 'passRate', 'avgLatencyMs', 'results', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'suiteId', 'suiteName', 'agentId', 'agentName',
+          'model', 'totalCases', 'passedCases', 'passRate', 'avgLatencyMs', 'results', 'createdAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
+        data.suiteId is string && isValidId(data.suiteId) &&
+        data.suiteName is string && data.suiteName.size() >= 1 && data.suiteName.size() <= 80 &&
+        data.agentId is string && isValidId(data.agentId) &&
+        data.agentName is string && data.agentName.size() >= 1 && data.agentName.size() <= 80 &&
+        data.model is string && data.model.size() <= 60 &&
+        data.totalCases is number && data.totalCases >= 1 && data.totalCases <= 25 &&
+        data.passedCases is number && data.passedCases >= 0 && data.passedCases <= 25 &&
+        data.passRate is number && data.passRate >= 0 && data.passRate <= 100 &&
+        data.avgLatencyMs is number && data.avgLatencyMs >= 0 && data.avgLatencyMs <= 600000 &&
+        data.results is list && data.results.size() <= 25 &&
+        (data.results.size() == 0 || data.results[0] is map) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidCustomTool(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'slug', 'description', 'method',
+          'url', 'headers', 'parameters', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'name', 'slug', 'description', 'method',
+          'url', 'headers', 'parameters', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 48 &&
+        data.slug.matches('^[a-z][a-z0-9_]*$') &&
+        data.description is string && data.description.size() <= 300 &&
+        data.method in ['GET', 'POST', 'PUT'] &&
+        data.url is string && data.url.size() >= 8 && data.url.size() <= 500 &&
+        data.url.matches('^https?://.+') &&
+        data.headers is list && data.headers.size() <= 8 &&
+        (data.headers.size() == 0 || data.headers[0] is map) &&
+        data.parameters is list && data.parameters.size() <= 10 &&
+        (data.parameters.size() == 0 || data.parameters[0] is map) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkflowRun(data) {
+      return data.keys().hasAll([
+          'ownerId', 'workflowId', 'workflowName', 'inputPrompt', 'status',
+          'totalLatencyMs', 'stepCount', 'finalOutputPreview', 'errorMessage', 'steps', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'workflowId', 'workflowName', 'inputPrompt', 'status',
+          'totalLatencyMs', 'stepCount', 'finalOutputPreview', 'errorMessage', 'steps', 'createdAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId) &&
+        data.workflowId is string && isValidId(data.workflowId) &&
+        data.workflowName is string && data.workflowName.size() >= 1 && data.workflowName.size() <= 80 &&
+        data.inputPrompt is string && data.inputPrompt.size() <= 4000 &&
+        data.status in ['success', 'error'] &&
+        data.totalLatencyMs is number && data.totalLatencyMs >= 0 && data.totalLatencyMs <= 600000 &&
+        data.stepCount is number && data.stepCount >= 0 && data.stepCount <= 8 &&
+        data.finalOutputPreview is string && data.finalOutputPreview.size() <= 1000 &&
+        data.errorMessage is string && data.errorMessage.size() <= 500 &&
+        data.steps is list && data.steps.size() <= 8 &&
+        (data.steps.size() == 0 || data.steps[0] is map) &&
+        data.createdAt is timestamp;
+    }
+
+    // 4. Collection Rules
+
+    // Users (Strictly private owner-only profile, no email/PII stored)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUser(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUser(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'seededTemplates', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Agents & Immutable Prompt Versions
+    match /agents/{agentId} {
+      allow get: if isValidId(agentId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(agentId) &&
+        isValidAgent(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(agentId) &&
+        isValidAgent(incoming()) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'description', 'category', 'avatarKey',
+          'model', 'thinkingLevel', 'systemInstruction',
+          'enabledTools', 'customToolIds', 'knowledgeIds', 'starterPrompts', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(agentId) && existing().ownerId == request.auth.uid;
+
+      match /versions/{versionId} {
+        allow get: if isValidId(agentId) &&
+          isValidId(versionId) &&
+          isSignedIn() &&
+          existing().ownerId == request.auth.uid &&
+          get(/databases/$(database)/documents/agents/$(agentId)).data.ownerId == request.auth.uid;
+        allow list: if isSignedIn() &&
+          resource.data.ownerId == request.auth.uid &&
+          get(/databases/$(database)/documents/agents/$(agentId)).data.ownerId == request.auth.uid;
+        allow create: if isVerified() &&
+          isValidId(agentId) &&
+          isValidId(versionId) &&
+          isValidAgentVersion(incoming(), agentId) &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/agents/$(agentId)) &&
+          get(/databases/$(database)/documents/agents/$(agentId)).data.ownerId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isVerified() &&
+          isValidId(agentId) &&
+          isValidId(versionId) &&
+          existing().ownerId == request.auth.uid &&
+          get(/databases/$(database)/documents/agents/$(agentId)).data.ownerId == request.auth.uid;
+      }
+    }
+
+    // Multi-Agent Workflows
+    match /workflows/{workflowId} {
+      allow get: if isValidId(workflowId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(workflowId) &&
+        isValidWorkflow(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(workflowId) &&
+        isValidWorkflow(incoming()) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'description', 'steps', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(workflowId) && existing().ownerId == request.auth.uid;
+    }
+
+    // Knowledge Base Documents
+    match /knowledge/{docId} {
+      allow get: if isValidId(docId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(docId) &&
+        isValidKnowledge(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(docId) &&
+        isValidKnowledge(incoming()) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'category', 'content', 'charCount', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(docId) && existing().ownerId == request.auth.uid;
+    }
+
+    // Conversations
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(conversationId) &&
+        isValidConversation(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/agents/$(incoming().agentId)) &&
+        get(/databases/$(database)/documents/agents/$(incoming().agentId)).data.ownerId == request.auth.uid;
+      allow update: if isVerified() &&
+        isValidId(conversationId) &&
+        isValidConversation(incoming()) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().agentId == existing().agentId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'agentName', 'messageCount', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(conversationId) && existing().ownerId == request.auth.uid;
+
+      // Messages Subcollection (Master Gate on parent conversation)
+      match /messages/{messageId} {
+        allow get: if isValidId(conversationId) &&
+          isValidId(messageId) &&
+          isSignedIn() &&
+          existing().ownerId == request.auth.uid &&
+          get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+        allow list: if isSignedIn() &&
+          resource.data.ownerId == request.auth.uid &&
+          get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+        allow create: if isVerified() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          isValidMessage(incoming()) &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
+          get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isVerified() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          existing().ownerId == request.auth.uid &&
+          get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+      }
+    }
+
+    // Execution Logs (Immutable append-only records)
+    match /runs/{runId} {
+      allow get: if isValidId(runId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(runId) &&
+        isValidRun(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(runId) && existing().ownerId == request.auth.uid;
+    }
+
+    // Evaluation Suites
+    match /evalSuites/{suiteId} {
+      allow get: if isValidId(suiteId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(suiteId) &&
+        isValidEvalSuite(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(suiteId) &&
+        isValidEvalSuite(incoming()) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'description', 'cases', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(suiteId) && existing().ownerId == request.auth.uid;
+    }
+
+    // Evaluation Runs (Immutable append-only records)
+    match /evalRuns/{evalRunId} {
+      allow get: if isValidId(evalRunId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(evalRunId) &&
+        isValidEvalRun(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(evalRunId) && existing().ownerId == request.auth.uid;
+    }
+
+    // Custom HTTP / Webhook Tools
+    match /customTools/{toolId} {
+      allow get: if isValidId(toolId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(toolId) &&
+        isValidCustomTool(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(toolId) &&
+        isValidCustomTool(incoming()) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'slug', 'description', 'method', 'url', 'headers', 'parameters', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(toolId) && existing().ownerId == request.auth.uid;
+    }
+
+    // Workflow Execution History (Immutable append-only records for step-by-step replay)
+    match /workflowRuns/{wfRunId} {
+      allow get: if isValidId(wfRunId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified() &&
+        isValidId(wfRunId) &&
+        isValidWorkflowRun(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(wfRunId) && existing().ownerId == request.auth.uid;
+    }
+  }
+}

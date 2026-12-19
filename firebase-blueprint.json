@@ -1,0 +1,691 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user profile metadata owned strictly by the authenticated user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "seededTemplates": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "photoURL", "seededTemplates", "createdAt", "updatedAt"]
+    },
+    "Agent": {
+      "title": "Agent",
+      "description": "A user-defined AI Agent configuration with model, tools, and knowledge attachments.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "category": {
+          "type": "string",
+          "enum": ["research", "engineering", "product", "writing", "data", "custom"]
+        },
+        "avatarKey": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "model": {
+          "type": "string",
+          "enum": ["gemini-helium", "gemini-3.5-flash-lite"]
+        },
+        "thinkingLevel": {
+          "type": "string",
+          "enum": ["minimal", "low", "medium", "high"]
+        },
+        "systemInstruction": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "enabledTools": {
+          "type": "array"
+        },
+        "customToolIds": {
+          "type": "array"
+        },
+        "knowledgeIds": {
+          "type": "array"
+        },
+        "starterPrompts": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "description",
+        "category",
+        "avatarKey",
+        "model",
+        "thinkingLevel",
+        "systemInstruction",
+        "enabledTools",
+        "knowledgeIds",
+        "starterPrompts",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "KnowledgeDoc": {
+      "title": "KnowledgeDoc",
+      "description": "A reusable text document attached as context to one or more AI Agents.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000
+        },
+        "charCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "category", "content", "charCount", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "A conversation session belonging to a user and referencing one of their AI Agents.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "agentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "agentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "messageCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "agentId", "agentName", "title", "messageCount", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "An individual user or assistant message inside a conversation subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant"]
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 30000
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "latencyMs": {
+          "type": "number"
+        },
+        "citations": {
+          "type": "array"
+        },
+        "traceSteps": {
+          "type": "array"
+        },
+        "knowledgeCitations": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "role", "content", "model", "latencyMs", "citations", "traceSteps", "createdAt"]
+    },
+    "RunLog": {
+      "title": "RunLog",
+      "description": "Execution telemetry record for each real AI Agent run.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "agentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "agentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "status": {
+          "type": "string",
+          "enum": ["success", "error"]
+        },
+        "promptPreview": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "outputPreview": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "toolsUsed": {
+          "type": "array"
+        },
+        "toolCallCount": {
+          "type": "number"
+        },
+        "citationCount": {
+          "type": "number"
+        },
+        "latencyMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "agentId",
+        "agentName",
+        "model",
+        "status",
+        "promptPreview",
+        "outputPreview",
+        "errorMessage",
+        "toolsUsed",
+        "toolCallCount",
+        "citationCount",
+        "latencyMs",
+        "createdAt"
+      ]
+    },
+    "AgentVersion": {
+      "title": "AgentVersion",
+      "description": "Immutable prompt and configuration snapshot for an Agent.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "agentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "versionNumber": {
+          "type": "number"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "systemInstruction": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "model": {
+          "type": "string",
+          "enum": ["gemini-helium", "gemini-3.5-flash-lite"]
+        },
+        "thinkingLevel": {
+          "type": "string",
+          "enum": ["minimal", "low", "medium", "high"]
+        },
+        "enabledTools": {
+          "type": "array"
+        },
+        "customToolIds": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "agentId",
+        "versionNumber",
+        "note",
+        "systemInstruction",
+        "model",
+        "thinkingLevel",
+        "enabledTools",
+        "createdAt"
+      ]
+    },
+    "Workflow": {
+      "title": "Workflow",
+      "description": "Multi-agent sequential orchestration workflow.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "steps": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "description", "steps", "createdAt", "updatedAt"]
+    },
+    "EvalSuite": {
+      "title": "EvalSuite",
+      "description": "Reusable batch regression evaluation suite containing test cases for Agents.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "cases": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "description", "cases", "createdAt", "updatedAt"]
+    },
+    "EvalRun": {
+      "title": "EvalRun",
+      "description": "Immutable batch evaluation run result comparing an Agent against an EvalSuite.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "suiteId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "suiteName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "agentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "agentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "totalCases": {
+          "type": "number"
+        },
+        "passedCases": {
+          "type": "number"
+        },
+        "passRate": {
+          "type": "number"
+        },
+        "avgLatencyMs": {
+          "type": "number"
+        },
+        "results": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "suiteId",
+        "suiteName",
+        "agentId",
+        "agentName",
+        "model",
+        "totalCases",
+        "passedCases",
+        "passRate",
+        "avgLatencyMs",
+        "results",
+        "createdAt"
+      ]
+    },
+    "CustomTool": {
+      "title": "CustomTool",
+      "description": "User-defined HTTP/Webhook tool with parameter schema callable by Agents.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "method": {
+          "type": "string",
+          "enum": ["GET", "POST", "PUT"]
+        },
+        "url": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 500
+        },
+        "headers": {
+          "type": "array"
+        },
+        "parameters": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "slug",
+        "description",
+        "method",
+        "url",
+        "headers",
+        "parameters",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkflowRun": {
+      "title": "WorkflowRun",
+      "description": "Immutable execution history record with per-step outputs and latency for replay.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workflowId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workflowName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "inputPrompt": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["success", "error"]
+        },
+        "totalLatencyMs": {
+          "type": "number"
+        },
+        "stepCount": {
+          "type": "number"
+        },
+        "finalOutputPreview": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "steps": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "workflowId",
+        "workflowName",
+        "inputPrompt",
+        "status",
+        "totalLatencyMs",
+        "stepCount",
+        "finalOutputPreview",
+        "errorMessage",
+        "steps",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated user profile document strictly isolated to its owner."
+    },
+    "/agents/{agentId}": {
+      "schema": { "$ref": "#/entities/Agent" },
+      "description": "User-owned AI Agent definitions."
+    },
+    "/agents/{agentId}/versions/{versionId}": {
+      "schema": { "$ref": "#/entities/AgentVersion" },
+      "description": "Immutable prompt version snapshots belonging to an Agent."
+    },
+    "/workflows/{workflowId}": {
+      "schema": { "$ref": "#/entities/Workflow" },
+      "description": "User-owned multi-agent orchestration pipelines."
+    },
+    "/knowledge/{docId}": {
+      "schema": { "$ref": "#/entities/KnowledgeDoc" },
+      "description": "User-owned knowledge base reference documents."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Conversation threads owned by the user."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Messages belonging to a user-owned conversation."
+    },
+    "/runs/{runId}": {
+      "schema": { "$ref": "#/entities/RunLog" },
+      "description": "Execution logs for Agent invocations."
+    },
+    "/evalSuites/{suiteId}": {
+      "schema": { "$ref": "#/entities/EvalSuite" },
+      "description": "User-owned Agent evaluation suites and test cases."
+    },
+    "/evalRuns/{evalRunId}": {
+      "schema": { "$ref": "#/entities/EvalRun" },
+      "description": "Immutable batch regression evaluation run records."
+    },
+    "/customTools/{toolId}": {
+      "schema": { "$ref": "#/entities/CustomTool" },
+      "description": "User-owned custom HTTP/Webhook tools callable by Agents."
+    },
+    "/workflowRuns/{wfRunId}": {
+      "schema": { "$ref": "#/entities/WorkflowRun" },
+      "description": "Immutable multi-agent workflow execution history for step-by-step replay."
+    }
+  }
+}

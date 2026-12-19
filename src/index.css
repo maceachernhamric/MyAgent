@@ -1,0 +1,246 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #f8fafc;
+    color: #0f172a;
+    text-rendering: optimizeLegibility;
+    transition: background-color 150ms ease, color 150ms ease;
+  }
+
+  .dark body,
+  html.dark {
+    background-color: #020617;
+    color: #f1f5f9;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [role="button"][aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+/* Clean scrollbars for workspace panes */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}
+
+/* Markdown prose styles for agent output */
+.agent-markdown {
+  line-height: 1.65;
+  font-size: 0.9375rem;
+  color: #1e293b;
+}
+
+.dark .agent-markdown {
+  color: #e2e8f0;
+}
+
+.agent-markdown p + p {
+  margin-top: 0.75rem;
+}
+
+.agent-markdown h1,
+.agent-markdown h2,
+.agent-markdown h3,
+.agent-markdown h4 {
+  font-weight: 600;
+  color: #0f172a;
+  margin-top: 1.25rem;
+  margin-bottom: 0.5rem;
+  line-height: 1.35;
+}
+
+.dark .agent-markdown h1,
+.dark .agent-markdown h2,
+.dark .agent-markdown h3,
+.dark .agent-markdown h4 {
+  color: #f8fafc;
+}
+
+.agent-markdown h1 {
+  font-size: 1.25rem;
+}
+
+.agent-markdown h2 {
+  font-size: 1.125rem;
+}
+
+.agent-markdown h3 {
+  font-size: 1rem;
+}
+
+.agent-markdown ul,
+.agent-markdown ol {
+  margin-top: 0.5rem;
+  margin-bottom: 0.75rem;
+  padding-left: 1.35rem;
+}
+
+.agent-markdown ul {
+  list-style-type: disc;
+}
+
+.agent-markdown ol {
+  list-style-type: decimal;
+}
+
+.agent-markdown li + li {
+  margin-top: 0.25rem;
+}
+
+.agent-markdown a {
+  color: #1d4ed8;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.agent-markdown a:hover {
+  color: #1e40af;
+}
+
+.dark .agent-markdown a {
+  color: #60a5fa;
+}
+
+.dark .agent-markdown a:hover {
+  color: #93c5fd;
+}
+
+.agent-markdown code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background-color: #f1f5f9;
+  color: #0f172a;
+  padding: 0.125rem 0.35rem;
+  border-radius: 0.25rem;
+}
+
+.dark .agent-markdown code {
+  background-color: #1e293b;
+  color: #f1f5f9;
+}
+
+.agent-markdown pre {
+  margin-top: 0.75rem;
+  margin-bottom: 0.75rem;
+  background-color: #0f172a;
+  color: #f8fafc;
+  padding: 0.875rem 1rem;
+  border-radius: 0.5rem;
+  overflow-x: auto;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+}
+
+.dark .agent-markdown pre {
+  background-color: #020617;
+  border: 1px solid #1e293b;
+}
+
+.agent-markdown pre code {
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  font-size: inherit;
+}
+
+.agent-markdown blockquote {
+  margin-top: 0.75rem;
+  margin-bottom: 0.75rem;
+  padding: 0.5rem 0.875rem;
+  border: 1px solid #e2e8f0;
+  background-color: #f8fafc;
+  border-radius: 0.375rem;
+  color: #475569;
+}
+
+.dark .agent-markdown blockquote {
+  border-color: #334155;
+  background-color: #0f172a;
+  color: #cbd5e1;
+}
+
+.agent-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 0.75rem;
+  margin-bottom: 0.75rem;
+  font-size: 0.875rem;
+}
+
+.agent-markdown th,
+.agent-markdown td {
+  border: 1px solid #e2e8f0;
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+}
+
+.dark .agent-markdown th,
+.dark .agent-markdown td {
+  border-color: #334155;
+}
+
+.agent-markdown th {
+  background-color: #f8fafc;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.dark .agent-markdown th {
+  background-color: #1e293b;
+  color: #f8fafc;
+}
+
+.agent-markdown hr {
+  border: 0;
+  border-top: 1px solid #e2e8f0;
+  margin: 1rem 0;
+}
+
+.dark .agent-markdown hr {
+  border-top-color: #334155;
+}

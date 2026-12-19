@@ -1,0 +1,1305 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  Activity,
+  BookOpen,
+  Bot,
+  FlaskConical,
+  GitBranch,
+  LogOut,
+  Menu,
+  MessageSquare,
+  Moon,
+  Plus,
+  Sun,
+  Wrench,
+  X,
+} from 'lucide-react';
+import { auth, googleProvider } from './lib/firebase';
+import {
+  addMessage,
+  createAgent,
+  createAgentVersion,
+  createConversation,
+  createCustomTool,
+  createEvalRun,
+  createEvalSuite,
+  createKnowledge,
+  createRunLog,
+  createWorkflow,
+  createWorkflowRun,
+  deleteAgent,
+  deleteAgentVersion,
+  deleteConversation,
+  deleteCustomTool,
+  deleteEvalRun,
+  deleteEvalSuite,
+  deleteKnowledge,
+  deleteMessagesByIds,
+  deleteRunLog,
+  deleteWorkflow,
+  deleteWorkflowRun,
+  ensureUserProfile,
+  importStarterTemplates,
+  listAgents,
+  listAgentVersions,
+  listConversations,
+  listCustomTools,
+  listEvalRuns,
+  listEvalSuites,
+  listKnowledge,
+  listMessages,
+  listRuns,
+  listWorkflowRuns,
+  listWorkflows,
+  updateAgent,
+  updateConversationMeta,
+  updateCustomTool,
+  updateEvalSuite,
+  updateKnowledge,
+  updateWorkflow,
+} from './lib/firestoreService';
+import { consumeSsePost } from './lib/sse';
+import {
+  AgentConfig,
+  AgentDraftInput,
+  AgentVersion,
+  ChatMessage,
+  CitationItem,
+  ConversationSummary,
+  CustomTool,
+  CustomToolDraftInput,
+  EvalRun,
+  EvalSuite,
+  EvalSuiteDraftInput,
+  KnowledgeCitation,
+  KnowledgeDoc,
+  NavSection,
+  RunLog,
+  TraceStep,
+  WorkflowConfig,
+  WorkflowDraftInput,
+  WorkflowRunRecord,
+} from './types/agent';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { LandingView } from './components/LandingView';
+import { AgentsView } from './components/AgentsView';
+import { AgentEditorDrawer } from './components/AgentEditorDrawer';
+import { WorkflowsView } from './components/WorkflowsView';
+import { EvalsView } from './components/EvalsView';
+import { KnowledgeView } from './components/KnowledgeView';
+import { ToolsView } from './components/ToolsView';
+import { RunsView } from './components/RunsView';
+import { PlaygroundView, type StreamingDraft } from './components/PlaygroundView';
+
+const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof Bot }> = [
+  { id: 'agents', label: '我的 Agent', icon: Bot },
+  { id: 'workflows', label: '协作工作流', icon: GitBranch },
+  { id: 'playground', label: '对话调试', icon: MessageSquare },
+  { id: 'evals', label: '评测集', icon: FlaskConical },
+  { id: 'knowledge', label: '知识库', icon: BookOpen },
+  { id: 'tools', label: '工具中心', icon: Wrench },
+  { id: 'runs', label: '运行记录', icon: Activity },
+];
+
+const SECTION_TITLES: Record<NavSection, string> = {
+  agents: '我的 Agent',
+  workflows: '协作工作流',
+  playground: '对话调试',
+  evals: '评测集',
+  knowledge: '知识库',
+  tools: '工具中心',
+  runs: '运行记录',
+};
+
+const THEME_STORAGE_KEY = 'lingshu-theme';
+
+function WorkspaceApp() {
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === 'dark' || saved === 'light') return saved;
+    } catch {
+      // ignore storage access issues
+    }
+    return 'light';
+  });
+  const isDark = theme === 'dark';
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', isDark);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore storage write issues
+    }
+  }, [theme, isDark]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState('');
+
+  const [section, setSection] = useState<NavSection>('agents');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [loadingData, setLoadingData] = useState(false);
+  const [agents, setAgents] = useState<AgentConfig[]>([]);
+  const [workflows, setWorkflows] = useState<WorkflowConfig[]>([]);
+  const [workflowRuns, setWorkflowRuns] = useState<WorkflowRunRecord[]>([]);
+  const [customTools, setCustomTools] = useState<CustomTool[]>([]);
+  const [evalSuites, setEvalSuites] = useState<EvalSuite[]>([]);
+  const [evalRuns, setEvalRuns] = useState<EvalRun[]>([]);
+  const [knowledgeDocs, setKnowledgeDocs] = useState<KnowledgeDoc[]>([]);
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [runs, setRuns] = useState<RunLog[]>([]);
+
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingAgent, setEditingAgent] = useState<AgentConfig | null>(null);
+  const [agentVersions, setAgentVersions] = useState<AgentVersion[]>([]);
+  const [loadingVersions, setLoadingVersions] = useState(false);
+  const [savingAgent, setSavingAgent] = useState(false);
+  const [importingTemplates, setImportingTemplates] = useState(false);
+
+  const [activeAgentId, setActiveAgentId] = useState<string | null>(null);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [sendingMessage, setSendingMessage] = useState(false);
+  const [streamingDraft, setStreamingDraft] = useState<StreamingDraft | null>(null);
+  const [chatError, setChatError] = useState('');
+  const streamAbortRef = useRef<AbortController | null>(null);
+
+  const [toast, setToast] = useState<string>('');
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((prev) => (prev === msg ? '' : prev)), 2600);
+  }, []);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+    });
+    return unsub;
+  }, []);
+
+  const loadWorkspace = useCallback(
+    async (uid: string, currentUser: User) => {
+      setLoadingData(true);
+      try {
+        await ensureUserProfile(currentUser);
+        const [
+          agentList,
+          wfList,
+          wfRunList,
+          toolList,
+          suiteList,
+          evalRunList,
+          kbList,
+          convList,
+          runList,
+        ] = await Promise.all([
+          listAgents(uid),
+          listWorkflows(uid),
+          listWorkflowRuns(uid),
+          listCustomTools(uid),
+          listEvalSuites(uid),
+          listEvalRuns(uid),
+          listKnowledge(uid),
+          listConversations(uid),
+          listRuns(uid),
+        ]);
+        setAgents(agentList);
+        setWorkflows(wfList);
+        setWorkflowRuns(wfRunList);
+        setCustomTools(toolList);
+        setEvalSuites(suiteList);
+        setEvalRuns(evalRunList);
+        setKnowledgeDocs(kbList);
+        setConversations(convList);
+        setRuns(runList);
+        if (agentList.length > 0) {
+          setActiveAgentId((prev) =>
+            prev && agentList.some((a) => a.id === prev) ? prev : agentList[0].id
+          );
+        }
+      } catch (err) {
+        console.error('Failed to load workspace:', err);
+        showToast('读取云端数据时出错，请刷新重试。');
+      } finally {
+        setLoadingData(false);
+      }
+    },
+    [showToast]
+  );
+
+  useEffect(() => {
+    if (!authReady || !user) {
+      setAgents([]);
+      setWorkflows([]);
+      setWorkflowRuns([]);
+      setCustomTools([]);
+      setEvalSuites([]);
+      setEvalRuns([]);
+      setKnowledgeDocs([]);
+      setConversations([]);
+      setRuns([]);
+      setMessages([]);
+      setAgentVersions([]);
+      setActiveConversationId(null);
+      setStreamingDraft(null);
+      return;
+    }
+    void loadWorkspace(user.uid, user);
+  }, [authReady, user, loadWorkspace]);
+
+  // Load version snapshots whenever opening the editor for an existing agent
+  const openEditorForAgent = useCallback(
+    async (agent: AgentConfig | null) => {
+      setEditingAgent(agent);
+      setEditorOpen(true);
+      if (!agent || !user) {
+        setAgentVersions([]);
+        return;
+      }
+      setLoadingVersions(true);
+      try {
+        const list = await listAgentVersions(user.uid, agent.id);
+        setAgentVersions(list);
+      } catch {
+        setAgentVersions([]);
+      } finally {
+        setLoadingVersions(false);
+      }
+    },
+    [user]
+  );
+
+  const handleSignIn = async () => {
+    setSigningIn(true);
+    setAuthError('');
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '登录取消或失败，请重试。';
+      setAuthError(
+        msg.includes('popup-closed-by-user') ? '已取消登录弹窗，请重新点击登录。' : msg
+      );
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    streamAbortRef.current?.abort();
+    await signOut(auth);
+  };
+
+  // --- Agent CRUD + Prompt Version Snapshots ---
+  const handleCreateSnapshot = async (
+    agentId: string,
+    draft: AgentDraftInput,
+    note: string
+  ) => {
+    if (!user) return;
+    const nextNum =
+      agentVersions.reduce((max, v) => Math.max(max, v.versionNumber || 0), 0) + 1;
+    const created = await createAgentVersion(user.uid, agentId, {
+      versionNumber: nextNum,
+      note,
+      systemInstruction: draft.systemInstruction,
+      model: draft.model,
+      thinkingLevel: draft.thinkingLevel,
+      enabledTools: draft.enabledTools,
+      customToolIds: draft.customToolIds || [],
+    });
+    setAgentVersions((prev) => [created, ...prev]);
+    showToast(`已保存版本快照 v${created.versionNumber}`);
+  };
+
+  const handleDeleteVersion = async (agentId: string, versionId: string) => {
+    await deleteAgentVersion(agentId, versionId);
+    setAgentVersions((prev) => prev.filter((v) => v.id !== versionId));
+    showToast('已删除版本快照');
+  };
+
+  const handleSaveAgent = async (
+    draft: AgentDraftInput,
+    editingId?: string,
+    snapshotNote?: string
+  ) => {
+    if (!user) return;
+    setSavingAgent(true);
+    try {
+      if (editingId) {
+        const previous = agents.find((a) => a.id === editingId);
+        const promptChanged =
+          previous &&
+          (previous.systemInstruction !== draft.systemInstruction ||
+            previous.model !== draft.model ||
+            previous.thinkingLevel !== draft.thinkingLevel ||
+            JSON.stringify(previous.enabledTools) !== JSON.stringify(draft.enabledTools) ||
+            JSON.stringify(previous.customToolIds || []) !==
+              JSON.stringify(draft.customToolIds || []));
+
+        await updateAgent(editingId, draft);
+
+        if (promptChanged || snapshotNote) {
+          try {
+            const existingVers = await listAgentVersions(user.uid, editingId);
+            const nextNum =
+              existingVers.reduce((max, v) => Math.max(max, v.versionNumber || 0), 0) + 1;
+            const snap = await createAgentVersion(user.uid, editingId, {
+              versionNumber: nextNum,
+              note: snapshotNote || '更新配置自动归档',
+              systemInstruction: draft.systemInstruction,
+              model: draft.model,
+              thinkingLevel: draft.thinkingLevel,
+              enabledTools: draft.enabledTools,
+              customToolIds: draft.customToolIds || [],
+            });
+            setAgentVersions([snap, ...existingVers]);
+          } catch {
+            // Non-blocking snapshot failure
+          }
+        }
+
+        setAgents((prev) =>
+          prev.map((a) =>
+            a.id === editingId
+              ? {
+                  ...a,
+                  ...draft,
+                  customToolIds: draft.customToolIds || [],
+                  thinkingLevel:
+                    draft.model === 'gemini-3.5-flash-lite' ? 'minimal' : draft.thinkingLevel,
+                }
+              : a
+          )
+        );
+        showToast(promptChanged ? 'Agent 已更新并生成新版本快照' : 'Agent 配置已更新');
+      } else {
+        const created = await createAgent(user.uid, draft);
+        try {
+          await createAgentVersion(user.uid, created.id, {
+            versionNumber: 1,
+            note: '初始创建版本',
+            systemInstruction: draft.systemInstruction,
+            model: draft.model,
+            thinkingLevel: draft.thinkingLevel,
+            enabledTools: draft.enabledTools,
+            customToolIds: draft.customToolIds || [],
+          });
+        } catch {
+          // Non-blocking snapshot failure
+        }
+        setAgents((prev) => [created, ...prev]);
+        setActiveAgentId(created.id);
+        showToast('已创建新的 Agent');
+      }
+      setEditorOpen(false);
+      setEditingAgent(null);
+    } finally {
+      setSavingAgent(false);
+    }
+  };
+
+  const handleDuplicateAgent = async (agent: AgentConfig) => {
+    if (!user) return;
+    const created = await createAgent(user.uid, {
+      name: `${agent.name}（副本）`.slice(0, 80),
+      description: agent.description,
+      category: agent.category,
+      avatarKey: agent.avatarKey,
+      model: agent.model,
+      thinkingLevel: agent.thinkingLevel,
+      systemInstruction: agent.systemInstruction,
+      enabledTools: [...agent.enabledTools],
+      customToolIds: [...(agent.customToolIds || [])],
+      knowledgeIds: [...agent.knowledgeIds],
+      starterPrompts: [...agent.starterPrompts],
+    });
+    setAgents((prev) => [created, ...prev]);
+    showToast('已复制 Agent');
+  };
+
+  const handleDeleteAgent = async (agentId: string) => {
+    await deleteAgent(agentId);
+    setAgents((prev) => {
+      const next = prev.filter((a) => a.id !== agentId);
+      if (activeAgentId === agentId) {
+        setActiveAgentId(next[0]?.id || null);
+      }
+      return next;
+    });
+    showToast('已删除 Agent');
+  };
+
+  const handleImportTemplates = async () => {
+    if (!user || importingTemplates) return;
+    setImportingTemplates(true);
+    try {
+      const created = await importStarterTemplates(user.uid);
+      setAgents((prev) => [...created, ...prev]);
+      if (!activeAgentId && created[0]) setActiveAgentId(created[0].id);
+      showToast(`已导入 ${created.length} 个示例 Agent 模板`);
+    } catch {
+      showToast('导入模板失败，请稍后重试。');
+    } finally {
+      setImportingTemplates(false);
+    }
+  };
+
+  // --- Workflow CRUD ---
+  const handleCreateWorkflow = async (input: WorkflowDraftInput) => {
+    if (!user) throw new Error('未登录');
+    const created = await createWorkflow(user.uid, input);
+    setWorkflows((prev) => [created, ...prev]);
+    showToast('已创建协作工作流');
+    return created;
+  };
+
+  const handleUpdateWorkflow = async (id: string, input: WorkflowDraftInput) => {
+    await updateWorkflow(id, input);
+    setWorkflows((prev) => prev.map((w) => (w.id === id ? { ...w, ...input } : w)));
+    showToast('已更新协作工作流');
+  };
+
+  const handleDeleteWorkflow = async (id: string) => {
+    await deleteWorkflow(id);
+    setWorkflows((prev) => prev.filter((w) => w.id !== id));
+    showToast('已删除工作流');
+  };
+
+  const handleRecordWorkflowRun = async (payload: {
+    workflow: WorkflowConfig;
+    prompt: string;
+    finalOutput: string;
+    status: 'success' | 'error';
+    errorMessage: string;
+    toolsUsed: string[];
+    toolCallCount: number;
+    citationCount: number;
+    latencyMs: number;
+  }) => {
+    if (!user) return;
+    try {
+      const log = await createRunLog(user.uid, {
+        agentId: payload.workflow.id,
+        agentName: `[工作流] ${payload.workflow.name}`.slice(0, 80),
+        model: 'multi-agent',
+        status: payload.status,
+        promptPreview: payload.prompt,
+        outputPreview: payload.finalOutput,
+        errorMessage: payload.errorMessage,
+        toolsUsed: payload.toolsUsed,
+        toolCallCount: payload.toolCallCount,
+        citationCount: payload.citationCount,
+        latencyMs: payload.latencyMs,
+      });
+      setRuns((prev) => [log, ...prev]);
+    } catch {
+      // Non-blocking run log error
+    }
+  };
+
+  const handleSaveWorkflowRun = async (
+    input: Omit<WorkflowRunRecord, 'id' | 'ownerId' | 'createdAt'>
+  ) => {
+    if (!user) return;
+    const saved = await createWorkflowRun(user.uid, input);
+    setWorkflowRuns((prev) => [saved, ...prev]);
+    return saved;
+  };
+
+  const handleDeleteWorkflowRun = async (wfRunId: string) => {
+    await deleteWorkflowRun(wfRunId);
+    setWorkflowRuns((prev) => prev.filter((r) => r.id !== wfRunId));
+    showToast('已删除工作流回放记录');
+  };
+
+  // --- Custom Webhook Tools CRUD ---
+  const handleCreateCustomTool = async (input: CustomToolDraftInput) => {
+    if (!user) throw new Error('未登录');
+    const created = await createCustomTool(user.uid, input);
+    setCustomTools((prev) => [created, ...prev]);
+    showToast('已创建自定义 Webhook 工具');
+    return created;
+  };
+
+  const handleUpdateCustomTool = async (toolId: string, input: CustomToolDraftInput) => {
+    await updateCustomTool(toolId, input);
+    setCustomTools((prev) =>
+      prev.map((t) => (t.id === toolId ? { ...t, ...input } : t))
+    );
+    showToast('已更新自定义工具');
+  };
+
+  const handleDeleteCustomTool = async (toolId: string) => {
+    await deleteCustomTool(toolId);
+    setCustomTools((prev) => prev.filter((t) => t.id !== toolId));
+    showToast('已删除自定义工具');
+  };
+
+  // --- Eval Suites & Runs CRUD ---
+  const handleCreateEvalSuite = async (input: EvalSuiteDraftInput) => {
+    if (!user) throw new Error('未登录');
+    const created = await createEvalSuite(user.uid, input);
+    setEvalSuites((prev) => [created, ...prev]);
+    showToast('已创建评测集');
+    return created;
+  };
+
+  const handleUpdateEvalSuite = async (suiteId: string, input: EvalSuiteDraftInput) => {
+    await updateEvalSuite(suiteId, input);
+    setEvalSuites((prev) => prev.map((s) => (s.id === suiteId ? { ...s, ...input } : s)));
+    showToast('已更新评测集');
+  };
+
+  const handleDeleteEvalSuite = async (suiteId: string) => {
+    await deleteEvalSuite(suiteId);
+    setEvalSuites((prev) => prev.filter((s) => s.id !== suiteId));
+    showToast('已删除评测集');
+  };
+
+  const handleCreateEvalRun = async (
+    input: Omit<EvalRun, 'id' | 'ownerId' | 'createdAt'>
+  ) => {
+    if (!user) throw new Error('未登录');
+    const saved = await createEvalRun(user.uid, input);
+    setEvalRuns((prev) => [saved, ...prev]);
+    showToast(`回归评测完成，通过率 ${saved.passRate}%`);
+    return saved;
+  };
+
+  const handleDeleteEvalRun = async (runId: string) => {
+    await deleteEvalRun(runId);
+    setEvalRuns((prev) => prev.filter((r) => r.id !== runId));
+    showToast('已删除评测记录');
+  };
+
+  // --- Knowledge Base CRUD ---
+  const handleCreateKnowledge = async (input: {
+    title: string;
+    category: string;
+    content: string;
+  }) => {
+    if (!user) throw new Error('未登录');
+    const created = await createKnowledge(user.uid, input);
+    setKnowledgeDocs((prev) => [created, ...prev]);
+    return created;
+  };
+
+  const handleUpdateKnowledge = async (
+    docId: string,
+    input: { title: string; category: string; content: string }
+  ) => {
+    await updateKnowledge(docId, input);
+    setKnowledgeDocs((prev) =>
+      prev.map((d) =>
+        d.id === docId
+          ? {
+              ...d,
+              title: input.title,
+              category: input.category,
+              content: input.content,
+              charCount: input.content.trim().length,
+            }
+          : d
+      )
+    );
+  };
+
+  const handleDeleteKnowledge = async (docId: string) => {
+    await deleteKnowledge(docId);
+    setKnowledgeDocs((prev) => prev.filter((d) => d.id !== docId));
+    showToast('已删除知识库文档');
+  };
+
+  // --- Conversations & SSE Streaming Messaging (with Stop / Edit-Resend / Retry) ---
+  const handleOpenChatWithAgent = (agent: AgentConfig) => {
+    streamAbortRef.current?.abort();
+    setActiveAgentId(agent.id);
+    setActiveConversationId(null);
+    setMessages([]);
+    setChatError('');
+    setStreamingDraft(null);
+    setSection('playground');
+  };
+
+  const handleSelectConversation = async (conversationId: string) => {
+    if (!user) return;
+    streamAbortRef.current?.abort();
+    const conv = conversations.find((c) => c.id === conversationId);
+    if (conv) setActiveAgentId(conv.agentId);
+    setActiveConversationId(conversationId);
+    setChatError('');
+    setStreamingDraft(null);
+    setLoadingMessages(true);
+    try {
+      const list = await listMessages(user.uid, conversationId);
+      setMessages(list);
+    } catch {
+      setChatError('读取历史消息失败。');
+    } finally {
+      setLoadingMessages(false);
+    }
+  };
+
+  const handleNewConversation = () => {
+    streamAbortRef.current?.abort();
+    setActiveConversationId(null);
+    setMessages([]);
+    setChatError('');
+    setStreamingDraft(null);
+  };
+
+  const handleDeleteConversation = async (conversationId: string) => {
+    if (!user) return;
+    await deleteConversation(user.uid, conversationId);
+    setConversations((prev) => prev.filter((c) => c.id !== conversationId));
+    if (activeConversationId === conversationId) {
+      setActiveConversationId(null);
+      setMessages([]);
+    }
+    showToast('已删除对话记录');
+  };
+
+  const handleStopGeneration = useCallback(() => {
+    streamAbortRef.current?.abort();
+  }, []);
+
+  const runMessageStream = async (
+    text: string,
+    baseHistory: ChatMessage[],
+    options?: { skipUserSave?: boolean; overrideConvId?: string | null }
+  ) => {
+    if (!user || sendingMessage) return;
+    const agent = agents.find((a) => a.id === activeAgentId) || agents[0];
+    if (!agent) return;
+
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+
+    setSendingMessage(true);
+    setChatError('');
+    setStreamingDraft({
+      content: '',
+      model: agent.model,
+      traceSteps: [],
+      citations: [],
+      knowledgeCitations: [],
+    });
+    const startedAt = Date.now();
+
+    let convId = options?.overrideConvId ?? activeConversationId;
+    let convTitle = conversations.find((c) => c.id === convId)?.title || text.slice(0, 32);
+    let currentCount = baseHistory.length;
+
+    let partialText = '';
+    const collectedTrace: TraceStep[] = [];
+    const collectedCitations: CitationItem[] = [];
+    let collectedKbCitations: KnowledgeCitation[] = [];
+
+    try {
+      if (!convId) {
+        const createdConv = await createConversation(user.uid, agent, text.slice(0, 36));
+        convId = createdConv.id;
+        convTitle = createdConv.title;
+        setActiveConversationId(convId);
+        setConversations((prev) => [createdConv, ...prev]);
+        currentCount = 0;
+      }
+
+      const historyPayload = (options?.skipUserSave ? baseHistory.slice(0, -1) : baseHistory)
+        .slice(-16)
+        .map((m) => ({
+          role: m.role,
+          content: m.content,
+        }));
+
+      if (!options?.skipUserSave) {
+        const savedUserMsg = await addMessage(user.uid, convId, {
+          role: 'user',
+          content: text,
+          model: agent.model,
+          latencyMs: 0,
+          citations: [],
+          traceSteps: [],
+        });
+        setMessages([...baseHistory, savedUserMsg]);
+        currentCount = baseHistory.length + 1;
+      }
+
+      const attachedDocs = knowledgeDocs
+        .filter((d) => agent.knowledgeIds.includes(d.id))
+        .map((d) => ({ id: d.id, title: d.title, content: d.content }));
+
+      const attachedCustomTools = customTools.filter((ct) =>
+        (agent.customToolIds || []).includes(ct.id)
+      );
+
+      interface StreamDonePayload {
+        outputText?: string;
+        model?: string;
+        latencyMs?: number;
+        citations?: CitationItem[];
+        knowledgeCitations?: KnowledgeCitation[];
+        traceSteps?: TraceStep[];
+        toolsUsed?: string[];
+        toolCallCount?: number;
+      }
+      const streamState: { done: StreamDonePayload | null; error: string } = {
+        done: null,
+        error: '',
+      };
+
+      await consumeSsePost(
+        '/api/agent/stream',
+        {
+          model: agent.model,
+          thinkingLevel: agent.thinkingLevel,
+          systemInstruction: agent.systemInstruction,
+          enabledTools: agent.enabledTools,
+          knowledgeDocs: attachedDocs,
+          customTools: attachedCustomTools,
+          history: historyPayload,
+          prompt: text,
+        },
+        ({ event, data }) => {
+          const payload = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
+          if (event === 'delta') {
+            const deltaText = typeof payload.text === 'string' ? payload.text : '';
+            if (deltaText) {
+              partialText += deltaText;
+              setStreamingDraft((prev) =>
+                prev ? { ...prev, content: prev.content + deltaText } : prev
+              );
+            }
+          } else if (event === 'trace') {
+            const step = payload.step as TraceStep | undefined;
+            if (step) {
+              collectedTrace.push(step);
+              setStreamingDraft((prev) =>
+                prev ? { ...prev, traceSteps: [...prev.traceSteps, step].slice(0, 40) } : prev
+              );
+            }
+          } else if (event === 'knowledge_citations') {
+            const items = Array.isArray(payload.items)
+              ? (payload.items as KnowledgeCitation[]).slice(0, 12)
+              : [];
+            if (items.length > 0) {
+              collectedKbCitations = items;
+              setStreamingDraft((prev) =>
+                prev ? { ...prev, knowledgeCitations: items } : prev
+              );
+            }
+          } else if (event === 'citation') {
+            const cit = payload.citation as CitationItem | undefined;
+            if (cit && !collectedCitations.some((c) => c.url === cit.url)) {
+              collectedCitations.push(cit);
+              setStreamingDraft((prev) =>
+                prev && !prev.citations.some((c) => c.url === cit.url)
+                  ? { ...prev, citations: [...prev.citations, cit].slice(0, 20) }
+                  : prev
+              );
+            }
+          } else if (event === 'done') {
+            streamState.done = payload as StreamDonePayload;
+          } else if (event === 'error') {
+            streamState.error =
+              typeof payload.message === 'string' ? payload.message : '流式生成失败';
+          }
+        },
+        controller.signal
+      );
+
+      if (streamState.error) {
+        throw new Error(streamState.error);
+      }
+
+      const doneResult = streamState.done;
+      const finalOutput = doneResult?.outputText || partialText || 'Agent 未返回文本内容。';
+      const citations = Array.isArray(doneResult?.citations)
+        ? doneResult.citations
+        : collectedCitations;
+      const knowledgeCitations = Array.isArray(doneResult?.knowledgeCitations)
+        ? doneResult.knowledgeCitations
+        : collectedKbCitations;
+      const traceSteps = Array.isArray(doneResult?.traceSteps)
+        ? doneResult.traceSteps
+        : collectedTrace;
+      const latencyMs =
+        typeof doneResult?.latencyMs === 'number'
+          ? doneResult.latencyMs
+          : Date.now() - startedAt;
+      const toolsUsed = Array.isArray(doneResult?.toolsUsed) ? doneResult.toolsUsed : [];
+      const toolCallCount =
+        typeof doneResult?.toolCallCount === 'number' ? doneResult.toolCallCount : 0;
+
+      const savedAssistantMsg = await addMessage(user.uid, convId, {
+        role: 'assistant',
+        content: finalOutput,
+        model: doneResult?.model || agent.model,
+        latencyMs,
+        citations,
+        knowledgeCitations,
+        traceSteps,
+      });
+      setMessages((prev) => [...prev, savedAssistantMsg]);
+      setStreamingDraft(null);
+
+      const nextCount = currentCount + 1;
+      await updateConversationMeta(convId, {
+        title: convTitle,
+        agentName: agent.name,
+        messageCount: nextCount,
+      });
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === convId ? { ...c, messageCount: nextCount, agentName: agent.name } : c
+        )
+      );
+
+      const log = await createRunLog(user.uid, {
+        agentId: agent.id,
+        agentName: agent.name,
+        model: doneResult?.model || agent.model,
+        status: 'success',
+        promptPreview: text,
+        outputPreview: finalOutput,
+        errorMessage: '',
+        toolsUsed,
+        toolCallCount,
+        citationCount: citations.length,
+        latencyMs,
+      });
+      setRuns((prev) => [log, ...prev]);
+    } catch (err) {
+      setStreamingDraft(null);
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        if (convId && partialText.trim()) {
+          try {
+            const stoppedMsg = await addMessage(user.uid, convId, {
+              role: 'assistant',
+              content: `${partialText}\n\n（已停止生成）`,
+              model: agent.model,
+              latencyMs: Date.now() - startedAt,
+              citations: collectedCitations,
+              knowledgeCitations: collectedKbCitations,
+              traceSteps: collectedTrace,
+            });
+            setMessages((prev) => [...prev, stoppedMsg]);
+            const nextCount = currentCount + 1;
+            await updateConversationMeta(convId, {
+              title: convTitle,
+              agentName: agent.name,
+              messageCount: nextCount,
+            });
+            setConversations((prev) =>
+              prev.map((c) =>
+                c.id === convId ? { ...c, messageCount: nextCount, agentName: agent.name } : c
+              )
+            );
+          } catch {
+            // ignore secondary save failure on stop
+          }
+        }
+        showToast('已停止生成');
+        return;
+      }
+
+      const errMsg = err instanceof Error ? err.message : '执行失败，请稍后重试。';
+      setChatError(errMsg);
+      try {
+        const errLog = await createRunLog(user.uid, {
+          agentId: agent.id,
+          agentName: agent.name,
+          model: agent.model,
+          status: 'error',
+          promptPreview: text,
+          outputPreview: '',
+          errorMessage: errMsg,
+          toolsUsed: [],
+          toolCallCount: 0,
+          citationCount: 0,
+          latencyMs: Date.now() - startedAt,
+        });
+        setRuns((prev) => [errLog, ...prev]);
+      } catch {
+        // Ignore secondary log error
+      }
+    } finally {
+      setSendingMessage(false);
+      streamAbortRef.current = null;
+    }
+  };
+
+  const handleSendMessage = async (text: string) => {
+    await runMessageStream(text, messages);
+  };
+
+  const handleEditAndResend = async (messageId: string, newText: string) => {
+    if (!user || !activeConversationId || sendingMessage) return;
+    const idx = messages.findIndex((m) => m.id === messageId);
+    if (idx === -1) return;
+
+    const kept = messages.slice(0, idx);
+    const removedIds = messages.slice(idx).map((m) => m.id);
+    setMessages(kept);
+    try {
+      await deleteMessagesByIds(activeConversationId, removedIds);
+    } catch {
+      // Proceed even if cleanup fails partially
+    }
+    await runMessageStream(newText, kept, { overrideConvId: activeConversationId });
+  };
+
+  const handleRetryLastResponse = async () => {
+    if (!user || !activeConversationId || sendingMessage || messages.length === 0) return;
+
+    const lastIdx = messages.length - 1;
+    const lastMsg = messages[lastIdx];
+
+    if (lastMsg.role === 'assistant') {
+      const prevUserIdx = lastIdx - 1;
+      const prevUser = messages[prevUserIdx];
+      if (!prevUser || prevUser.role !== 'user') return;
+
+      const kept = messages.slice(0, lastIdx);
+      setMessages(kept);
+      try {
+        await deleteMessagesByIds(activeConversationId, [lastMsg.id]);
+      } catch {
+        // non-blocking
+      }
+      await runMessageStream(prevUser.content, kept, {
+        skipUserSave: true,
+        overrideConvId: activeConversationId,
+      });
+    } else if (lastMsg.role === 'user') {
+      await runMessageStream(lastMsg.content, messages, {
+        skipUserSave: true,
+        overrideConvId: activeConversationId,
+      });
+    }
+  };
+
+  const handleDeleteRun = async (runId: string) => {
+    await deleteRunLog(runId);
+    setRuns((prev) => prev.filter((r) => r.id !== runId));
+    showToast('已删除执行记录');
+  };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center">
+        <div className="text-sm text-slate-500 dark:text-slate-400">正在初始化工作台...</div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <LandingView
+        signingIn={signingIn}
+        authError={authError}
+        isDark={isDark}
+        onToggleTheme={toggleTheme}
+        onSignIn={handleSignIn}
+      />
+    );
+  }
+
+  const sidebarContent = (
+    <div className="flex flex-col h-full">
+      <div className="h-16 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
+        <span className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
+          灵枢 Agent
+        </span>
+        <button
+          type="button"
+          onClick={() => setMobileMenuOpen(false)}
+          aria-label="关闭导航菜单"
+          className="lg:hidden p-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
+        {NAV_ITEMS.map((item) => {
+          const Icon = item.icon;
+          const active = section === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                setSection(item.id);
+                setMobileMenuOpen(false);
+              }}
+              className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                active
+                  ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800/70'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2 shrink-0">
+        <button
+          type="button"
+          onClick={toggleTheme}
+          className="w-full flex items-center justify-between px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
+        >
+          <span className="inline-flex items-center gap-2">
+            {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            <span>{isDark ? '浅色模式' : '深色模式'}</span>
+          </span>
+          <span className="text-[11px] text-slate-400 dark:text-slate-500">
+            {isDark ? 'Dark' : 'Light'}
+          </span>
+        </button>
+
+        <div className="flex items-center gap-2.5 px-2 py-2">
+          {user.photoURL ? (
+            <img
+              src={user.photoURL}
+              alt={user.displayName || '用户头像'}
+              referrerPolicy="no-referrer"
+              className="w-8 h-8 rounded-full border border-slate-200 dark:border-slate-700 object-cover shrink-0"
+            />
+          ) : (
+            <div className="w-8 h-8 rounded-full bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center justify-center shrink-0">
+              {(user.displayName || 'U').slice(0, 1).toUpperCase()}
+            </div>
+          )}
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
+              {user.displayName || '工作台用户'}
+            </div>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="mt-0.5 inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 transition-colors"
+            >
+              <LogOut className="w-3 h-3" />
+              <span>退出登录</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:block w-60 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0 sticky top-0 h-screen">
+        {sidebarContent}
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-slate-900/30 dark:bg-black/60"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-hidden="true"
+          />
+          <aside className="relative w-64 max-w-[80vw] bg-white dark:bg-slate-900 h-full border-r border-slate-200 dark:border-slate-800 z-10">
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <div className="flex-1 flex flex-col min-w-0">
+        <header className="h-16 px-5 lg:px-8 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4 sticky top-0 z-20 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="打开导航菜单"
+              className="lg:hidden p-1.5 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <h1 className="text-base font-semibold text-slate-900 dark:text-slate-100 truncate whitespace-nowrap">
+              {SECTION_TITLES[section]}
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            {section !== 'playground' && section !== 'workflows' && section !== 'evals' && (
+              <button
+                type="button"
+                onClick={() => void openEditorForAgent(null)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>新建 Agent</span>
+              </button>
+            )}
+          </div>
+        </header>
+
+        <main className="flex-1 min-w-0">
+          {section === 'agents' && (
+            <AgentsView
+              agents={agents}
+              loading={loadingData}
+              importing={importingTemplates}
+              onCreateNew={() => void openEditorForAgent(null)}
+              onEdit={(agent) => void openEditorForAgent(agent)}
+              onDuplicate={handleDuplicateAgent}
+              onDelete={handleDeleteAgent}
+              onChat={handleOpenChatWithAgent}
+              onImportTemplates={handleImportTemplates}
+            />
+          )}
+
+          {section === 'workflows' && (
+            <WorkflowsView
+              workflows={workflows}
+              workflowRuns={workflowRuns}
+              agents={agents}
+              knowledgeDocs={knowledgeDocs}
+              customTools={customTools}
+              loading={loadingData}
+              onCreateWorkflow={handleCreateWorkflow}
+              onUpdateWorkflow={handleUpdateWorkflow}
+              onDeleteWorkflow={handleDeleteWorkflow}
+              onSaveWorkflowRun={handleSaveWorkflowRun}
+              onDeleteWorkflowRun={handleDeleteWorkflowRun}
+              onRecordWorkflowRun={handleRecordWorkflowRun}
+              onGoToAgents={() => setSection('agents')}
+            />
+          )}
+
+          {section === 'playground' && (
+            <PlaygroundView
+              agents={agents}
+              knowledgeDocs={knowledgeDocs}
+              conversations={conversations}
+              activeAgentId={activeAgentId}
+              activeConversationId={activeConversationId}
+              messages={messages}
+              loadingMessages={loadingMessages}
+              sending={sendingMessage}
+              streamingDraft={streamingDraft}
+              chatError={chatError}
+              onSelectAgent={(agentId) => {
+                streamAbortRef.current?.abort();
+                setActiveAgentId(agentId);
+                setActiveConversationId(null);
+                setMessages([]);
+                setChatError('');
+                setStreamingDraft(null);
+              }}
+              onSelectConversation={handleSelectConversation}
+              onNewConversation={handleNewConversation}
+              onDeleteConversation={handleDeleteConversation}
+              onSendMessage={handleSendMessage}
+              onStopGeneration={handleStopGeneration}
+              onEditAndResend={handleEditAndResend}
+              onRetryLastResponse={handleRetryLastResponse}
+              onEditAgent={(agent) => void openEditorForAgent(agent)}
+              onGoToAgents={() => setSection('agents')}
+            />
+          )}
+
+          {section === 'evals' && (
+            <EvalsView
+              suites={evalSuites}
+              evalRuns={evalRuns}
+              agents={agents}
+              knowledgeDocs={knowledgeDocs}
+              customTools={customTools}
+              loading={loadingData}
+              onCreateSuite={handleCreateEvalSuite}
+              onUpdateSuite={handleUpdateEvalSuite}
+              onDeleteSuite={handleDeleteEvalSuite}
+              onCreateEvalRun={handleCreateEvalRun}
+              onDeleteEvalRun={handleDeleteEvalRun}
+              onGoToAgents={() => setSection('agents')}
+            />
+          )}
+
+          {section === 'knowledge' && (
+            <KnowledgeView
+              docs={knowledgeDocs}
+              agents={agents}
+              loading={loadingData}
+              onCreate={handleCreateKnowledge}
+              onUpdate={handleUpdateKnowledge}
+              onDelete={handleDeleteKnowledge}
+            />
+          )}
+
+          {section === 'tools' && (
+            <ToolsView
+              customTools={customTools}
+              loading={loadingData}
+              onCreateCustomTool={handleCreateCustomTool}
+              onUpdateCustomTool={handleUpdateCustomTool}
+              onDeleteCustomTool={handleDeleteCustomTool}
+            />
+          )}
+
+          {section === 'runs' && (
+            <RunsView
+              runs={runs}
+              loading={loadingData}
+              isDark={isDark}
+              onDeleteRun={handleDeleteRun}
+            />
+          )}
+        </main>
+      </div>
+
+      <AgentEditorDrawer
+        open={editorOpen}
+        editingAgent={editingAgent}
+        knowledgeDocs={knowledgeDocs}
+        customTools={customTools}
+        versions={agentVersions}
+        loadingVersions={loadingVersions}
+        saving={savingAgent}
+        onClose={() => {
+          setEditorOpen(false);
+          setEditingAgent(null);
+        }}
+        onSave={handleSaveAgent}
+        onCreateSnapshot={handleCreateSnapshot}
+        onDeleteVersion={handleDeleteVersion}
+      />
+
+      {toast && (
+        <div className="fixed bottom-5 right-5 z-50 px-4 py-2.5 text-sm font-medium text-white bg-slate-900 dark:bg-slate-800 border border-transparent dark:border-slate-700 rounded-lg shadow-lg">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <WorkspaceApp />
+    </ErrorBoundary>
+  );
+}

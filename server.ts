@@ -1,0 +1,1818 @@
+import dotenv from 'dotenv';
+import dns from 'dns/promises';
+import express, { type Response } from 'express';
+import fs from 'fs';
+import net from 'net';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI } from '@google/genai';
+import { retrieveRelevantChunks, type RetrievedChunk } from './src/lib/kbRetrieval.ts';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const isProduction = process.env.NODE_ENV === 'production';
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
+
+const ALLOWED_MODELS = new Set(['gemini-helium', 'gemini-3.5-flash-lite']);
+const ALLOWED_THINKING_LEVELS = new Set(['minimal', 'low', 'medium', 'high']);
+const ALLOWED_TOOLS = new Set([
+  'google_search',
+  'url_context',
+  'calculate_expression',
+  'get_current_datetime',
+  'analyze_text_stats',
+  'format_json_schema',
+]);
+
+// --- Safe URL validation & outbound HTTP/Webhook guard (blocks private/loopback/link-local IPs & DNS aliases) ---
+function isBlockedIpAddress(ip: string): boolean {
+  const version = net.isIP(ip);
+  if (version === 4) {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true; // multicast / reserved
+    return false;
+  }
+  if (version === 6) {
+    const lower = ip.toLowerCase();
+    if (lower === '::1' || lower === '::') return true;
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // unique local
+    if (lower.startsWith('fe80') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) {
+      return true; // link-local
+    }
+    if (lower.startsWith('::ffff:')) {
+      return isBlockedIpAddress(lower.slice(7));
+    }
+    return false;
+  }
+  return false;
+}
+
+function validatePublicHttpUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('请输入有效的完整网页或接口链接（需以 http:// 或 https:// 开头）。');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('仅支持 http:// 或 https:// 协议的公开地址。');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localhost')
+  ) {
+    throw new Error('出于安全限制，不允许访问本地或内网地址。');
+  }
+  if (net.isIP(host) && isBlockedIpAddress(host)) {
+    throw new Error('出于安全限制，不允许访问私有或保留 IP 地址段。');
+  }
+  return parsed;
+}
+
+async function validatePublicHttpUrlWithDns(rawUrl: string): Promise<URL> {
+  const parsed = validatePublicHttpUrl(rawUrl);
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (!net.isIP(host)) {
+    let records: Array<{ address: string; family: number }>;
+    try {
+      records = await dns.lookup(host, { all: true });
+    } catch {
+      throw new Error(`无法解析目标域名: ${host}`);
+    }
+    if (!records || records.length === 0) {
+      throw new Error(`目标域名未返回有效 IP: ${host}`);
+    }
+    for (const rec of records) {
+      if (isBlockedIpAddress(rec.address)) {
+        throw new Error('出于安全限制，目标域名指向内网或保留地址，已拒绝请求。');
+      }
+    }
+  }
+  return parsed;
+}
+
+interface SanitizedCustomToolParam {
+  name: string;
+  type: 'string' | 'number' | 'boolean';
+  description: string;
+  required: boolean;
+}
+
+interface SanitizedCustomTool {
+  id: string;
+  name: string;
+  slug: string;
+  fnName: string;
+  description: string;
+  method: 'GET' | 'POST' | 'PUT';
+  url: string;
+  headers: Array<{ key: string; value: string }>;
+  parameters: SanitizedCustomToolParam[];
+}
+
+const BLOCKED_REQUEST_HEADERS = new Set([
+  'host',
+  'content-length',
+  'connection',
+  'transfer-encoding',
+  'upgrade',
+  'keep-alive',
+  'proxy-authorization',
+]);
+
+function sanitizeCustomTools(rawTools: unknown): SanitizedCustomTool[] {
+  if (!Array.isArray(rawTools)) return [];
+  const usedNames = new Set<string>();
+  const result: SanitizedCustomTool[] = [];
+
+  for (const raw of rawTools.slice(0, 10)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const obj = raw as Record<string, unknown>;
+    const url = typeof obj.url === 'string' ? obj.url.trim().slice(0, 500) : '';
+    if (!url) continue;
+
+    const rawSlug =
+      typeof obj.slug === 'string' && obj.slug.trim()
+        ? obj.slug.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_')
+        : `webhook_${result.length + 1}`;
+    const safeSlug = /^[a-z]/.test(rawSlug) ? rawSlug.slice(0, 48) : `tool_${rawSlug.slice(0, 43)}`;
+    let fnName = ALLOWED_TOOLS.has(safeSlug) ? `wh_${safeSlug}` : safeSlug;
+    let suffix = 2;
+    while (usedNames.has(fnName) || ALLOWED_TOOLS.has(fnName)) {
+      fnName = `${safeSlug.slice(0, 40)}_${suffix++}`;
+    }
+    usedNames.add(fnName);
+
+    const methodRaw = typeof obj.method === 'string' ? obj.method.toUpperCase() : 'POST';
+    const method: 'GET' | 'POST' | 'PUT' =
+      methodRaw === 'GET' || methodRaw === 'PUT' ? methodRaw : 'POST';
+
+    const headers = Array.isArray(obj.headers)
+      ? obj.headers
+          .slice(0, 8)
+          .filter(
+            (h): h is { key: string; value: string } =>
+              Boolean(h && typeof h === 'object' && typeof (h as { key?: unknown }).key === 'string')
+          )
+          .map((h) => ({
+            key: String(h.key).trim().slice(0, 64),
+            value: String(h.value ?? '').replace(/[\r\n]+/g, '').trim().slice(0, 300),
+          }))
+          .filter(
+            (h) =>
+              h.key.length > 0 &&
+              /^[a-zA-Z0-9\-]+$/.test(h.key) &&
+              !BLOCKED_REQUEST_HEADERS.has(h.key.toLowerCase())
+          )
+      : [];
+
+    const parameters = Array.isArray(obj.parameters)
+      ? obj.parameters
+          .slice(0, 10)
+          .filter(
+            (p): p is Record<string, unknown> => Boolean(p && typeof p === 'object')
+          )
+          .map((p): SanitizedCustomToolParam | null => {
+            const pName =
+              typeof p.name === 'string' ? p.name.trim().replace(/[^a-zA-Z0-9_]/g, '').slice(0, 48) : '';
+            if (!pName) return null;
+            const rawType = typeof p.type === 'string' ? p.type : 'string';
+            const pType: 'string' | 'number' | 'boolean' =
+              rawType === 'number' || rawType === 'boolean' ? rawType : 'string';
+            return {
+              name: pName,
+              type: pType,
+              description: typeof p.description === 'string' ? p.description.trim().slice(0, 200) : '',
+              required: Boolean(p.required),
+            };
+          })
+          .filter((p): p is SanitizedCustomToolParam => p !== null)
+      : [];
+
+    result.push({
+      id: typeof obj.id === 'string' ? obj.id : fnName,
+      name: typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 60) : safeSlug,
+      slug: safeSlug,
+      fnName,
+      description:
+        typeof obj.description === 'string' && obj.description.trim()
+          ? obj.description.trim().slice(0, 300)
+          : `调用自定义 Webhook 接口 ${url}`,
+      method,
+      url,
+      headers,
+      parameters,
+    });
+  }
+
+  return result;
+}
+
+function buildCustomToolDeclaration(tool: SanitizedCustomTool): Record<string, unknown> {
+  const properties: Record<string, Record<string, unknown>> = {};
+  const required: string[] = [];
+  for (const p of tool.parameters) {
+    properties[p.name] = {
+      type: p.type,
+      description: p.description || `${p.name} 参数`,
+    };
+    if (p.required) required.push(p.name);
+  }
+  return {
+    type: 'function',
+    name: tool.fnName,
+    description: `${tool.name}: ${tool.description}`,
+    parameters: {
+      type: 'object',
+      properties,
+      required,
+    },
+  };
+}
+
+async function executeCustomWebhookTool(
+  tool: SanitizedCustomTool,
+  rawArgs: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  let targetUrl: URL;
+  try {
+    targetUrl = await validatePublicHttpUrlWithDns(tool.url);
+  } catch (err) {
+    return {
+      status: 'error',
+      error: err instanceof Error ? err.message : 'Webhook URL 校验未通过',
+    };
+  }
+
+  const reqHeaders: Record<string, string> = {
+    Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
+    'User-Agent': 'LingshuAgentWebhook/1.0',
+  };
+  for (const h of tool.headers) {
+    reqHeaders[h.key] = h.value;
+  }
+
+  const coercedArgs: Record<string, unknown> = {};
+  for (const p of tool.parameters) {
+    const val = rawArgs[p.name];
+    if (val === undefined || val === null || val === '') continue;
+    if (p.type === 'number') {
+      const n = Number(val);
+      if (Number.isFinite(n)) coercedArgs[p.name] = n;
+    } else if (p.type === 'boolean') {
+      coercedArgs[p.name] = typeof val === 'boolean' ? val : String(val).toLowerCase() === 'true';
+    } else {
+      coercedArgs[p.name] = String(val);
+    }
+  }
+  // Pass through any extra keys when no schema parameters defined
+  if (tool.parameters.length === 0) {
+    for (const [k, v] of Object.entries(rawArgs).slice(0, 12)) {
+      coercedArgs[k] = v;
+    }
+  }
+
+  const startedAt = Date.now();
+  try {
+    const fetchOpts: RequestInit = {
+      method: tool.method,
+      headers: reqHeaders,
+      redirect: 'error',
+      signal: AbortSignal.timeout(10000),
+    };
+
+    if (tool.method === 'GET') {
+      for (const [k, v] of Object.entries(coercedArgs)) {
+        targetUrl.searchParams.set(k, typeof v === 'string' ? v : JSON.stringify(v));
+      }
+    } else {
+      if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-type')) {
+        reqHeaders['Content-Type'] = 'application/json';
+      }
+      fetchOpts.body = JSON.stringify(coercedArgs);
+    }
+
+    const resp = await fetch(targetUrl.toString(), fetchOpts);
+    const rawText = await resp.text();
+    const truncated = rawText.length > 16000;
+    const bodyText = truncated ? `${rawText.slice(0, 16000)}...(已截断)` : rawText;
+
+    let parsedBody: unknown = bodyText;
+    const ct = resp.headers.get('content-type') || '';
+    if (ct.includes('json')) {
+      try {
+        parsedBody = JSON.parse(rawText);
+      } catch {
+        parsedBody = bodyText;
+      }
+    }
+
+    return {
+      status: resp.ok ? 'ok' : 'http_error',
+      httpStatus: resp.status,
+      latencyMs: Date.now() - startedAt,
+      truncated,
+      data: parsedBody,
+    };
+  } catch (err) {
+    return {
+      status: 'error',
+      latencyMs: Date.now() - startedAt,
+      error:
+        err instanceof Error
+          ? err.name === 'TimeoutError'
+            ? '请求超时（超过 10 秒）'
+            : err.message
+          : 'Webhook 请求失败',
+    };
+  }
+}
+
+// --- Safe recursive-descent math expression evaluator (no eval/Function) ---
+function safeEvalMath(rawExpr: string): number {
+  const expr = String(rawExpr || '').trim();
+  if (!expr || expr.length > 200) {
+    throw new Error('表达式为空或长度超出限制 (最多 200 字符)');
+  }
+
+  let pos = 0;
+  const skipWhitespace = () => {
+    while (pos < expr.length && /\s/.test(expr[pos])) pos++;
+  };
+  const peek = () => {
+    skipWhitespace();
+    return expr[pos] || '';
+  };
+
+  const parseExpression = (): number => {
+    let left = parseTerm();
+    while (true) {
+      const ch = peek();
+      if (ch === '+') {
+        pos++;
+        left += parseTerm();
+      } else if (ch === '-') {
+        pos++;
+        left -= parseTerm();
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+
+  const parseTerm = (): number => {
+    let left = parsePower();
+    while (true) {
+      const ch = peek();
+      if (ch === '*') {
+        pos++;
+        left *= parsePower();
+      } else if (ch === '/') {
+        pos++;
+        const right = parsePower();
+        if (right === 0) throw new Error('除数不能为零');
+        left /= right;
+      } else if (ch === '%') {
+        pos++;
+        const right = parsePower();
+        if (right === 0) throw new Error('取模除数不能为零');
+        left %= right;
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+
+  const parsePower = (): number => {
+    let base = parseUnary();
+    if (peek() === '^') {
+      pos++;
+      base = Math.pow(base, parsePower());
+    }
+    return base;
+  };
+
+  const parseUnary = (): number => {
+    const ch = peek();
+    if (ch === '+') {
+      pos++;
+      return parseUnary();
+    }
+    if (ch === '-') {
+      pos++;
+      return -parseUnary();
+    }
+    return parsePrimary();
+  };
+
+  const parseNumber = (): number => {
+    skipWhitespace();
+    const start = pos;
+    let hasDot = false;
+    while (pos < expr.length) {
+      const c = expr[pos];
+      if (c >= '0' && c <= '9') pos++;
+      else if (c === '.' && !hasDot) {
+        hasDot = true;
+        pos++;
+      } else break;
+    }
+    if (pos === start) throw new Error(`无法解析的字符: "${expr[pos] || ''}"`);
+    const num = Number(expr.slice(start, pos));
+    if (!Number.isFinite(num)) throw new Error('数值溢出或无效');
+    return num;
+  };
+
+  const parseArgs = (): number[] => {
+    const args: number[] = [];
+    if (peek() !== '(') throw new Error('函数调用缺少左括号');
+    pos++;
+    if (peek() === ')') {
+      pos++;
+      return args;
+    }
+    while (true) {
+      args.push(parseExpression());
+      const next = peek();
+      if (next === ',') pos++;
+      else if (next === ')') {
+        pos++;
+        break;
+      } else throw new Error('函数参数缺少右括号');
+    }
+    return args;
+  };
+
+  const parsePrimary = (): number => {
+    const ch = peek();
+    if (ch === '(') {
+      pos++;
+      const value = parseExpression();
+      if (peek() !== ')') throw new Error('括号未正确闭合');
+      pos++;
+      return value;
+    }
+    if ((ch >= '0' && ch <= '9') || ch === '.') return parseNumber();
+    if (/[a-zA-Z_]/.test(ch)) {
+      const start = pos;
+      while (pos < expr.length && /[a-zA-Z0-9_]/.test(expr[pos])) pos++;
+      const ident = expr.slice(start, pos).toLowerCase();
+      if (ident === 'pi') return Math.PI;
+      if (ident === 'e') return Math.E;
+      const args = parseArgs();
+      switch (ident) {
+        case 'sqrt':
+          if (args.length !== 1 || args[0] < 0) throw new Error('sqrt 参数无效');
+          return Math.sqrt(args[0]);
+        case 'abs':
+          if (args.length !== 1) throw new Error('abs 需要 1 个参数');
+          return Math.abs(args[0]);
+        case 'round':
+          if (args.length === 1) return Math.round(args[0]);
+          if (args.length === 2) {
+            const factor = Math.pow(10, args[1]);
+            return Math.round(args[0] * factor) / factor;
+          }
+          throw new Error('round 参数数量无效');
+        case 'floor':
+          if (args.length !== 1) throw new Error('floor 需要 1 个参数');
+          return Math.floor(args[0]);
+        case 'ceil':
+          if (args.length !== 1) throw new Error('ceil 需要 1 个参数');
+          return Math.ceil(args[0]);
+        case 'ln':
+        case 'log':
+          if (args.length !== 1 || args[0] <= 0) throw new Error('log 参数必须大于 0');
+          return ident === 'ln' ? Math.log(args[0]) : Math.log10(args[0]);
+        case 'sin':
+          if (args.length !== 1) throw new Error('sin 需要 1 个参数');
+          return Math.sin(args[0]);
+        case 'cos':
+          if (args.length !== 1) throw new Error('cos 需要 1 个参数');
+          return Math.cos(args[0]);
+        case 'tan':
+          if (args.length !== 1) throw new Error('tan 需要 1 个参数');
+          return Math.tan(args[0]);
+        case 'min':
+          if (args.length < 1) throw new Error('min 至少需要 1 个参数');
+          return Math.min(...args);
+        case 'max':
+          if (args.length < 1) throw new Error('max 至少需要 1 个参数');
+          return Math.max(...args);
+        default:
+          throw new Error(`不支持的函数或常量: ${ident}`);
+      }
+    }
+    throw new Error(`无法解析的符号: "${ch}"`);
+  };
+
+  const result = parseExpression();
+  skipWhitespace();
+  if (pos !== expr.length) throw new Error(`多余的未解析字符: "${expr.slice(pos)}"`);
+  if (!Number.isFinite(result)) throw new Error('计算结果无效或溢出');
+  return Math.round(result * 1e12) / 1e12;
+}
+
+function executeServerTool(name: string, rawArgs: Record<string, unknown>): Record<string, unknown> {
+  if (name === 'calculate_expression') {
+    const expression = typeof rawArgs.expression === 'string' ? rawArgs.expression : '';
+    try {
+      return { expression, result: safeEvalMath(expression), status: 'ok' };
+    } catch (err) {
+      return { expression, status: 'error', error: err instanceof Error ? err.message : '计算失败' };
+    }
+  }
+
+  if (name === 'get_current_datetime') {
+    const tz =
+      typeof rawArgs.timezone === 'string' && rawArgs.timezone.trim()
+        ? rawArgs.timezone.trim()
+        : 'Asia/Shanghai';
+    const now = new Date();
+    try {
+      const formatted = new Intl.DateTimeFormat('zh-CN', {
+        timeZone: tz,
+        dateStyle: 'full',
+        timeStyle: 'long',
+      }).format(now);
+      return { timezone: tz, formatted, iso: now.toISOString(), unixMs: now.getTime(), status: 'ok' };
+    } catch {
+      return {
+        timezone: tz,
+        status: 'error',
+        error: `无效的时区标识: ${tz}，示例: Asia/Shanghai, UTC, America/New_York`,
+      };
+    }
+  }
+
+  if (name === 'analyze_text_stats') {
+    const text = typeof rawArgs.text === 'string' ? rawArgs.text : '';
+    const trimmed = text.trim();
+    const totalChars = text.length;
+    const nonSpaceChars = text.replace(/\s+/g, '').length;
+    const cjkChars = (text.match(/[\u4e00-\u9fff]/g) || []).length;
+    const englishWords = (text.match(/[a-zA-Z0-9]+(?:['-][a-zA-Z0-9]+)*/g) || []).length;
+    const paragraphs = trimmed ? trimmed.split(/\n\s*\n/).filter(Boolean).length : 0;
+    const lines = trimmed ? trimmed.split(/\r?\n/).length : 0;
+    const estimatedReadMinutes = Math.max(
+      0.5,
+      Math.round((cjkChars / 350 + englishWords / 220) * 10) / 10
+    );
+    const tokenCounts = new Map<string, number>();
+    const words = text.toLowerCase().match(/[a-zA-Z]{3,}|[\u4e00-\u9fff]{2,4}/g) || [];
+    for (const w of words) tokenCounts.set(w, (tokenCounts.get(w) || 0) + 1);
+    const topKeywords = Array.from(tokenCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([term, count]) => ({ term, count }));
+    return {
+      totalChars,
+      nonSpaceChars,
+      cjkChars,
+      englishWords,
+      paragraphs,
+      lines,
+      estimatedReadMinutes,
+      topKeywords,
+      status: 'ok',
+    };
+  }
+
+  if (name === 'format_json_schema') {
+    const jsonInput = typeof rawArgs.jsonString === 'string' ? rawArgs.jsonString : '';
+    try {
+      const parsed: unknown = JSON.parse(jsonInput);
+      const inferShape = (val: unknown, depth = 0): unknown => {
+        if (depth > 3) return typeof val;
+        if (val === null) return 'null';
+        if (Array.isArray(val)) return val.length > 0 ? [inferShape(val[0], depth + 1)] : [];
+        if (typeof val === 'object') {
+          const shape: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(val as Record<string, unknown>).slice(0, 20)) {
+            shape[k] = inferShape(v, depth + 1);
+          }
+          return shape;
+        }
+        return typeof val;
+      };
+      return {
+        valid: true,
+        rootType: Array.isArray(parsed) ? 'array' : parsed === null ? 'null' : typeof parsed,
+        formatted: JSON.stringify(parsed, null, 2),
+        inferredShape: inferShape(parsed),
+        status: 'ok',
+      };
+    } catch (err) {
+      return {
+        valid: false,
+        status: 'error',
+        error: err instanceof Error ? err.message : 'JSON 语法无效',
+      };
+    }
+  }
+
+  return { status: 'error', error: `未知工具: ${name}` };
+}
+
+const FUNCTION_DECLARATIONS: Record<string, {
+  type: 'function';
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}> = {
+  calculate_expression: {
+    type: 'function',
+    name: 'calculate_expression',
+    description: '精确计算数学表达式（支持四则运算、幂运算 ^、括号以及 sqrt/abs/round/floor/ceil/ln/log/sin/cos/tan/min/max/pi/e）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        expression: {
+          type: 'string',
+          description: '需要计算的数学表达式，例如 "(1280 * 1.13) / 12" 或 "sqrt(144) + round(3.14159, 2)"。',
+        },
+      },
+      required: ['expression'],
+    },
+  },
+  get_current_datetime: {
+    type: 'function',
+    name: 'get_current_datetime',
+    description: '获取服务器当前的精确日期、时间与时间戳，支持指定 IANA 时区。',
+    parameters: {
+      type: 'object',
+      properties: {
+        timezone: {
+          type: 'string',
+          description: 'IANA 时区名，例如 "Asia/Shanghai"、"UTC"、"America/New_York"。',
+        },
+      },
+      required: [],
+    },
+  },
+  analyze_text_stats: {
+    type: 'function',
+    name: 'analyze_text_stats',
+    description: '统计一段文本的字符数、中文字数、英文词数、段落数、预估阅读分钟数和高频关键词。',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: {
+          type: 'string',
+          description: '需要分析统计的原始文本内容。',
+        },
+      },
+      required: ['text'],
+    },
+  },
+  format_json_schema: {
+    type: 'function',
+    name: 'format_json_schema',
+    description: '校验 JSON 字符串是否合法，进行格式化美化，并推断其字段结构。',
+    parameters: {
+      type: 'object',
+      properties: {
+        jsonString: {
+          type: 'string',
+          description: '需要校验与格式化的 JSON 字符串。',
+        },
+      },
+      required: ['jsonString'],
+    },
+  },
+};
+
+function truncateStr(val: unknown, maxLen: number): string {
+  const s = typeof val === 'string' ? val : JSON.stringify(val ?? '');
+  if (!s) return '';
+  return s.length > maxLen ? `${s.slice(0, maxLen)}...` : s;
+}
+
+function formatGeminiError(err: unknown): { status: number; message: string } {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED') || raw.includes('403')) {
+    return {
+      status: 403,
+      message: 'API 密钥无效或权限不足，请在 Settings > Secrets 面板检查您的 GEMINI_API_KEY。',
+    };
+  }
+  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
+    return {
+      status: 429,
+      message: '当前 API 配额已达到上限或触发速率限制，请稍后重试，或在 Settings > Secrets 中检查计费状态。',
+    };
+  }
+  if (raw.includes('NOT_FOUND') || raw.includes('404')) {
+    return {
+      status: 404,
+      message: `请求的模型暂不可用：${raw}`,
+    };
+  }
+  return {
+    status: 500,
+    message: raw || '调用 Gemini Interactions API 失败，请稍后重试。',
+  };
+}
+
+interface TraceStep {
+  kind: 'thought' | 'search' | 'url' | 'tool_call' | 'tool_result';
+  title: string;
+  detail: string;
+}
+
+interface CitationItem {
+  url: string;
+  title: string;
+}
+
+interface AgentExecutionParams {
+  model?: unknown;
+  thinkingLevel?: unknown;
+  systemInstruction?: unknown;
+  enabledTools?: unknown;
+  customTools?: unknown;
+  knowledgeDocs?: unknown;
+  history?: unknown;
+  prompt: string;
+}
+
+interface AgentExecutionResult {
+  outputText: string;
+  model: string;
+  thinkingLevel: string;
+  latencyMs: number;
+  traceSteps: TraceStep[];
+  citations: CitationItem[];
+  knowledgeCitations: RetrievedChunk[];
+  toolsUsed: string[];
+  toolCallCount: number;
+}
+
+function normalizeAgentConfig(params: AgentExecutionParams) {
+  const model =
+    typeof params.model === 'string' && ALLOWED_MODELS.has(params.model)
+      ? params.model
+      : 'gemini-helium';
+
+  const requestedThinking =
+    typeof params.thinkingLevel === 'string' && ALLOWED_THINKING_LEVELS.has(params.thinkingLevel)
+      ? params.thinkingLevel
+      : model === 'gemini-3.5-flash-lite'
+        ? 'minimal'
+        : 'medium';
+
+  const thinkingLevel = model === 'gemini-3.5-flash-lite' ? 'minimal' : requestedThinking;
+  const baseInstruction =
+    typeof params.systemInstruction === 'string' ? params.systemInstruction.slice(0, 8000) : '';
+
+  const knowledgeDocs = Array.isArray(params.knowledgeDocs)
+    ? params.knowledgeDocs
+        .slice(0, 20)
+        .filter(
+          (d): d is { id?: string; title: string; content: string } =>
+            Boolean(
+              d &&
+                typeof d === 'object' &&
+                typeof (d as { content?: unknown }).content === 'string'
+            )
+        )
+        .map((d, idx) => ({
+          id: typeof d.id === 'string' && d.id ? d.id.slice(0, 128) : `doc_${idx + 1}`,
+          title: String(d.title || '未命名文档').slice(0, 120),
+          content: String(d.content).slice(0, 20000),
+        }))
+    : [];
+
+  const historyItems = Array.isArray(params.history)
+    ? params.history
+        .slice(-16)
+        .filter(
+          (m): m is { role: string; content: string } =>
+            Boolean(
+              m &&
+                typeof m === 'object' &&
+                typeof (m as { content?: unknown }).content === 'string' &&
+                (m as { content: string }).content.trim().length > 0
+            )
+        )
+    : [];
+
+  // Smart chunking & relevance retrieval instead of blind full-document dump
+  const lastUserMsg = [...historyItems].reverse().find((m) => m.role === 'user')?.content || '';
+  const retrievalQuery = `${params.prompt} ${lastUserMsg.slice(0, 200)}`.trim();
+  const knowledgeCitations = retrieveRelevantChunks(knowledgeDocs, retrievalQuery, {
+    topK: 6,
+    maxTotalChars: 5400,
+    maxChunkChars: 520,
+  });
+
+  let finalSystemInstruction = baseInstruction.trim();
+  if (knowledgeCitations.length > 0) {
+    const kbBlock = knowledgeCitations
+      .map(
+        (chunk) =>
+          `[${chunk.snippetId} · 《${chunk.docTitle}》 §${chunk.heading} (相关度 ${chunk.score})]\n${chunk.content}`
+      )
+      .join('\n\n');
+    finalSystemInstruction = [
+      finalSystemInstruction,
+      '系统已通过分段检索从挂载的知识库中提取出最相关的片段。请优先基于这些片段回答问题，并在引用处标明片段编号（如 [S1]）；如片段中未涵盖，请明确区分哪些内容来自外部工具或通用知识。',
+      kbBlock,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  const enabledTools = Array.isArray(params.enabledTools)
+    ? Array.from(
+        new Set(
+          params.enabledTools.filter(
+            (t): t is string => typeof t === 'string' && ALLOWED_TOOLS.has(t)
+          )
+        )
+      )
+    : [];
+
+  const customTools = sanitizeCustomTools(params.customTools);
+  const customToolMap = new Map<string, SanitizedCustomTool>(
+    customTools.map((t) => [t.fnName, t])
+  );
+
+  const sdkTools: Array<Record<string, unknown>> = [];
+  for (const toolId of enabledTools) {
+    if (toolId === 'google_search') sdkTools.push({ type: 'google_search' });
+    else if (toolId === 'url_context') sdkTools.push({ type: 'url_context' });
+    else if (FUNCTION_DECLARATIONS[toolId]) sdkTools.push(FUNCTION_DECLARATIONS[toolId]);
+  }
+  for (const ct of customTools) {
+    sdkTools.push(buildCustomToolDeclaration(ct));
+  }
+
+  const turnInput: Array<Record<string, unknown>> = [];
+  for (const msg of historyItems) {
+    if (msg.role === 'user') {
+      turnInput.push({
+        type: 'user_input',
+        content: [{ type: 'text', text: msg.content.slice(0, 8000) }],
+      });
+    } else if (msg.role === 'assistant') {
+      turnInput.push({
+        type: 'model_output',
+        content: [{ type: 'text', text: msg.content.slice(0, 12000) }],
+      });
+    }
+  }
+  turnInput.push({
+    type: 'user_input',
+    content: [{ type: 'text', text: params.prompt }],
+  });
+
+  return {
+    model,
+    thinkingLevel,
+    finalSystemInstruction,
+    sdkTools,
+    customToolMap,
+    knowledgeCitations,
+    turnInput,
+  };
+}
+
+function writeSse(res: Response, event: string, data: unknown) {
+  if (res.writableEnded || res.destroyed) return;
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+function initSseHeaders(res: Response) {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+}
+
+async function executeAgentLoop(
+  params: AgentExecutionParams,
+  callbacks?: {
+    onDelta?: (text: string) => void;
+    onTrace?: (step: TraceStep) => void;
+    onCitation?: (citation: CitationItem) => void;
+    onKnowledgeCitations?: (items: RetrievedChunk[]) => void;
+  }
+): Promise<AgentExecutionResult> {
+  const startedAt = Date.now();
+  const {
+    model,
+    thinkingLevel,
+    finalSystemInstruction,
+    sdkTools,
+    customToolMap,
+    knowledgeCitations,
+    turnInput,
+  } = normalizeAgentConfig(params);
+
+  const traceSteps: TraceStep[] = [];
+  const citationsMap = new Map<string, CitationItem>();
+  const toolsUsedSet = new Set<string>();
+  let toolCallCount = 0;
+  let accumulatedText = '';
+
+  const pushTrace = (step: TraceStep) => {
+    if (traceSteps.length < 40) {
+      traceSteps.push(step);
+      callbacks?.onTrace?.(step);
+    }
+  };
+
+  if (knowledgeCitations.length > 0) {
+    callbacks?.onKnowledgeCitations?.(knowledgeCitations);
+    pushTrace({
+      kind: 'thought',
+      title: `知识库分段检索 · 命中 ${knowledgeCitations.length} 段`,
+      detail: knowledgeCitations
+        .map(
+          (k) =>
+            `[${k.snippetId}] 《${k.docTitle}》§${k.heading} (得分 ${k.score}${k.matchedTerms.length ? ` · 词: ${k.matchedTerms.join('/')}` : ''})`
+        )
+        .join('\n'),
+    });
+  }
+
+  const pushCitation = (url: string, title: string) => {
+    if (!url.startsWith('http') || citationsMap.has(url) || citationsMap.size >= 20) return;
+    const item = { url, title: title.trim().slice(0, 120) || url };
+    citationsMap.set(url, item);
+    callbacks?.onCitation?.(item);
+  };
+
+  const MAX_ROUNDS = 4;
+  let currentInput: Array<Record<string, unknown>> = turnInput;
+  const useStream = Boolean(callbacks?.onDelta || callbacks?.onTrace);
+
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    const requestPayload: Record<string, unknown> = {
+      model,
+      input: currentInput,
+      store: false,
+      generation_config: {
+        thinking_level: thinkingLevel,
+      },
+    };
+    if (finalSystemInstruction) {
+      requestPayload.system_instruction = finalSystemInstruction;
+    }
+    if (sdkTools.length > 0) {
+      requestPayload.tools = sdkTools;
+    }
+
+    let steps: Array<Record<string, unknown>> = [];
+    let roundText = '';
+
+    if (useStream) {
+      requestPayload.stream = true;
+      const stream = (await ai.interactions.create(
+        requestPayload as never
+      )) as unknown as AsyncIterable<Record<string, unknown>>;
+
+      const stepDrafts = new Map<number, Record<string, unknown>>();
+      const thoughtBuffer = new Map<number, string>();
+
+      for await (const event of stream) {
+        const eventType = typeof event.event_type === 'string' ? event.event_type : '';
+
+        if (eventType === 'step.delta') {
+          const delta = event.delta as Record<string, unknown> | undefined;
+          const idx = typeof event.step_index === 'number' ? event.step_index : -1;
+          if (delta?.type === 'text' && typeof delta.text === 'string' && delta.text) {
+            roundText += delta.text;
+            accumulatedText += delta.text;
+            callbacks?.onDelta?.(delta.text);
+          } else if (delta?.type === 'thought_summary' && typeof delta.text === 'string' && idx >= 0) {
+            thoughtBuffer.set(idx, (thoughtBuffer.get(idx) || '') + delta.text);
+          }
+        } else if (eventType === 'step.stop') {
+          const idx = typeof event.step_index === 'number' ? event.step_index : -1;
+          const stepObj = event.step as Record<string, unknown> | undefined;
+          if (stepObj) {
+            if (idx >= 0) stepDrafts.set(idx, stepObj);
+            else steps.push(stepObj);
+          }
+          if (idx >= 0 && thoughtBuffer.has(idx)) {
+            const tb = (thoughtBuffer.get(idx) || '').trim();
+            if (tb) pushTrace({ kind: 'thought', title: '推理思考', detail: truncateStr(tb, 1200) });
+            thoughtBuffer.delete(idx);
+          }
+        } else if (eventType === 'interaction.completed') {
+          const completed = event.interaction as Record<string, unknown> | undefined;
+          if (completed && Array.isArray(completed.steps)) {
+            steps = completed.steps as Array<Record<string, unknown>>;
+          }
+        }
+      }
+
+      if (steps.length === 0 && stepDrafts.size > 0) {
+        steps = Array.from(stepDrafts.entries())
+          .sort((a, b) => a[0] - b[0])
+          .map(([, v]) => v);
+      }
+    } else {
+      const interaction = await ai.interactions.create(requestPayload as never);
+      steps = Array.isArray(interaction.steps) ? (interaction.steps as Array<Record<string, unknown>>) : [];
+      if (typeof interaction.output_text === 'string' && interaction.output_text.trim()) {
+        roundText = interaction.output_text;
+      }
+    }
+
+    const pendingCalls: Array<{
+      id: string;
+      name: string;
+      arguments: Record<string, unknown>;
+    }> = [];
+
+    for (const step of steps) {
+      const stepType = typeof step.type === 'string' ? step.type : '';
+
+      if (stepType === 'thought') {
+        const summary = Array.isArray(step.summary) ? step.summary : [];
+        const thoughtText = summary
+          .filter(
+            (c): c is { type: string; text: string } =>
+              Boolean(
+                c &&
+                  typeof c === 'object' &&
+                  (c as { type?: unknown }).type === 'text' &&
+                  typeof (c as { text?: unknown }).text === 'string'
+              )
+          )
+          .map((c) => c.text)
+          .join('')
+          .trim();
+        if (thoughtText) {
+          const alreadyLogged = traceSteps.some(
+            (t) => t.kind === 'thought' && t.detail === truncateStr(thoughtText, 1200)
+          );
+          if (!alreadyLogged) {
+            pushTrace({
+              kind: 'thought',
+              title: '推理思考',
+              detail: truncateStr(thoughtText, 1200),
+            });
+          }
+        }
+      } else if (stepType === 'google_search_call') {
+        toolsUsedSet.add('google_search');
+        toolCallCount++;
+        pushTrace({
+          kind: 'search',
+          title: 'Google 搜索调用',
+          detail: truncateStr(step.arguments ?? step, 600),
+        });
+      } else if (stepType === 'url_context_call') {
+        toolsUsedSet.add('url_context');
+        toolCallCount++;
+        pushTrace({
+          kind: 'url',
+          title: '网页上下文读取',
+          detail: truncateStr(step.arguments ?? step, 600),
+        });
+      } else if (stepType === 'function_call') {
+        const callId =
+          typeof step.id === 'string' ? step.id : `call_${Date.now()}_${pendingCalls.length}`;
+        const fnName = typeof step.name === 'string' ? step.name : 'unknown';
+        const fnArgs =
+          step.arguments && typeof step.arguments === 'object' && !Array.isArray(step.arguments)
+            ? (step.arguments as Record<string, unknown>)
+            : {};
+        toolsUsedSet.add(fnName);
+        toolCallCount++;
+        pendingCalls.push({ id: callId, name: fnName, arguments: fnArgs });
+        pushTrace({
+          kind: 'tool_call',
+          title: `调用工具 · ${fnName}`,
+          detail: truncateStr(fnArgs, 800),
+        });
+      } else if (stepType === 'model_output') {
+        const contentBlocks = Array.isArray(step.content) ? step.content : [];
+        for (const block of contentBlocks as Array<Record<string, unknown>>) {
+          if (block.type === 'text') {
+            const annotations = Array.isArray(block.annotations) ? block.annotations : [];
+            for (const ann of annotations as Array<Record<string, unknown>>) {
+              if (ann.type === 'url_citation' && typeof ann.url === 'string') {
+                pushCitation(
+                  ann.url,
+                  typeof ann.title === 'string' ? ann.title : ann.url
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (pendingCalls.length > 0 && round < MAX_ROUNDS - 1) {
+      const resultSteps = await Promise.all(
+        pendingCalls.map(async (call) => {
+          const customDef = customToolMap.get(call.name);
+          const toolOutput = customDef
+            ? await executeCustomWebhookTool(customDef, call.arguments)
+            : executeServerTool(call.name, call.arguments);
+          pushTrace({
+            kind: 'tool_result',
+            title: customDef ? `Webhook 返回 · ${customDef.name}` : `工具返回 · ${call.name}`,
+            detail: truncateStr(toolOutput, 1000),
+          });
+          return {
+            type: 'function_result',
+            call_id: call.id,
+            name: call.name,
+            result: JSON.stringify(toolOutput),
+          };
+        })
+      );
+      if (accumulatedText && !accumulatedText.endsWith('\n')) {
+        accumulatedText += '\n\n';
+        callbacks?.onDelta?.('\n\n');
+      }
+      currentInput = [...currentInput, ...steps, ...resultSteps];
+      continue;
+    }
+
+    if (!useStream) {
+      if (roundText.trim()) {
+        accumulatedText = roundText;
+      } else {
+        const collected: string[] = [];
+        for (const step of steps) {
+          if (step.type === 'model_output' && Array.isArray(step.content)) {
+            for (const block of step.content as Array<Record<string, unknown>>) {
+              if (block.type === 'text' && typeof block.text === 'string') {
+                collected.push(block.text);
+              }
+            }
+          }
+        }
+        accumulatedText = collected.join('\n').trim();
+      }
+    } else if (!accumulatedText.trim()) {
+      const collected: string[] = [];
+      for (const step of steps) {
+        if (step.type === 'model_output' && Array.isArray(step.content)) {
+          for (const block of step.content as Array<Record<string, unknown>>) {
+            if (block.type === 'text' && typeof block.text === 'string') {
+              collected.push(block.text);
+            }
+          }
+        }
+      }
+      const fallbackText = collected.join('\n').trim();
+      if (fallbackText) {
+        accumulatedText = fallbackText;
+        callbacks?.onDelta?.(fallbackText);
+      }
+    }
+    break;
+  }
+
+  const finalOutput =
+    accumulatedText.trim() ||
+    'Agent 已完成工具执行，但未返回文本内容，请尝试更明确地描述你的问题。';
+
+  return {
+    outputText: finalOutput,
+    model,
+    thinkingLevel,
+    latencyMs: Date.now() - startedAt,
+    traceSteps: traceSteps.slice(0, 40),
+    citations: Array.from(citationsMap.values()).slice(0, 20),
+    knowledgeCitations,
+    toolsUsed: Array.from(toolsUsedSet),
+    toolCallCount,
+  };
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '10mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ status: 'ok' });
+  });
+
+  app.post('/api/tools/test', (req, res) => {
+    const body = req.body as { toolName?: unknown; args?: unknown };
+    const toolName = typeof body?.toolName === 'string' ? body.toolName : '';
+    if (!Object.prototype.hasOwnProperty.call(FUNCTION_DECLARATIONS, toolName)) {
+      res.status(400).json({ error: `不支持的测试工具: ${toolName}` });
+      return;
+    }
+    const args =
+      body?.args && typeof body.args === 'object' && !Array.isArray(body.args)
+        ? (body.args as Record<string, unknown>)
+        : {};
+    const started = Date.now();
+    const output = executeServerTool(toolName, args);
+    res.json({ toolName, output, latencyMs: Date.now() - started });
+  });
+
+  // Live test runner for user-defined HTTP/Webhook tools
+  app.post('/api/tools/webhook/test', async (req, res) => {
+    try {
+      const body = req.body as { tool?: unknown; args?: unknown };
+      const sanitizedList = sanitizeCustomTools(body?.tool ? [body.tool] : []);
+      if (sanitizedList.length === 0) {
+        res.status(400).json({ error: '无效的 Webhook 工具配置，请填写有效的 http/https 地址。' });
+        return;
+      }
+      const args =
+        body?.args && typeof body.args === 'object' && !Array.isArray(body.args)
+          ? (body.args as Record<string, unknown>)
+          : {};
+      const started = Date.now();
+      const output = await executeCustomWebhookTool(sanitizedList[0], args);
+      res.json({
+        toolName: sanitizedList[0].name,
+        output,
+        latencyMs: Date.now() - started,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : '测试 Webhook 工具失败',
+      });
+    }
+  });
+
+  // Non-streaming single-agent run
+  app.post('/api/agent/run', async (req, res) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
+      if (!prompt) {
+        res.status(400).json({ error: '请输入要发送给 Agent 的指令或问题。' });
+        return;
+      }
+      if (prompt.length > 15000) {
+        res.status(400).json({ error: '输入内容过长（最多 15000 字符）。' });
+        return;
+      }
+      const result = await executeAgentLoop({
+        model: body.model,
+        thinkingLevel: body.thinkingLevel,
+        systemInstruction: body.systemInstruction,
+        enabledTools: body.enabledTools,
+        customTools: body.customTools,
+        knowledgeDocs: body.knowledgeDocs,
+        history: body.history,
+        prompt,
+      });
+      res.json(result);
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      console.error('[Agent Run Error]', err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // True SSE streaming single-agent run
+  app.post('/api/agent/stream', async (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
+    if (!prompt) {
+      res.status(400).json({ error: '请输入要发送给 Agent 的指令或问题。' });
+      return;
+    }
+    if (prompt.length > 15000) {
+      res.status(400).json({ error: '输入内容过长（最多 15000 字符）。' });
+      return;
+    }
+
+    initSseHeaders(res);
+    try {
+      const result = await executeAgentLoop(
+        {
+          model: body.model,
+          thinkingLevel: body.thinkingLevel,
+          systemInstruction: body.systemInstruction,
+          enabledTools: body.enabledTools,
+          customTools: body.customTools,
+          knowledgeDocs: body.knowledgeDocs,
+          history: body.history,
+          prompt,
+        },
+        {
+          onDelta: (text) => writeSse(res, 'delta', { text }),
+          onTrace: (step) => writeSse(res, 'trace', { step }),
+          onCitation: (citation) => writeSse(res, 'citation', { citation }),
+          onKnowledgeCitations: (items) => writeSse(res, 'knowledge_citations', { items }),
+        }
+      );
+      writeSse(res, 'done', result);
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      console.error('[Agent Stream Error]', err);
+      writeSse(res, 'error', { message: formatted.message });
+    } finally {
+      res.end();
+    }
+  });
+
+  // Sequential Multi-Agent Collaboration Workflow runner (SSE)
+  app.post('/api/workflow/run', async (req, res) => {
+    const startedAt = Date.now();
+    const body = req.body as {
+      input?: unknown;
+      steps?: unknown;
+    };
+    const userInput = typeof body?.input === 'string' ? body.input.trim() : '';
+    if (!userInput) {
+      res.status(400).json({ error: '请输入要交给工作流执行的初始任务。' });
+      return;
+    }
+    if (userInput.length > 12000) {
+      res.status(400).json({ error: '任务输入过长（最多 12000 字符）。' });
+      return;
+    }
+
+    const rawSteps = Array.isArray(body?.steps) ? body.steps.slice(0, 8) : [];
+    if (rawSteps.length === 0) {
+      res.status(400).json({ error: '工作流至少需要配置 1 个执行步骤。' });
+      return;
+    }
+
+    initSseHeaders(res);
+    let previousOutput = '';
+    const totalToolsUsed = new Set<string>();
+    let totalToolCalls = 0;
+    let totalCitations = 0;
+
+    try {
+      for (let i = 0; i < rawSteps.length; i++) {
+        const s = rawSteps[i] as Record<string, unknown>;
+        const label = typeof s.label === 'string' && s.label.trim() ? s.label.trim() : `步骤 ${i + 1}`;
+        const agentName = typeof s.agentName === 'string' ? s.agentName : 'Agent';
+        const template =
+          typeof s.instructionTemplate === 'string' && s.instructionTemplate.trim()
+            ? s.instructionTemplate
+            : i === 0
+              ? '{{input}}'
+              : '原始任务：\n{{input}}\n\n请基于上一阶段的输出继续推进：\n{{prev}}';
+
+        const stepPrompt = template
+          .replace(/\{\{input\}\}/g, userInput)
+          .replace(/\{\{prev\}\}/g, previousOutput || '（无上一阶段输出）')
+          .slice(0, 15000);
+
+        writeSse(res, 'step.start', {
+          stepIndex: i,
+          label,
+          agentName,
+          promptPreview: truncateStr(stepPrompt, 300),
+        });
+
+        const stepResult = await executeAgentLoop(
+          {
+            model: s.model,
+            thinkingLevel: s.thinkingLevel,
+            systemInstruction: s.systemInstruction,
+            enabledTools: s.enabledTools,
+            customTools: s.customTools,
+            knowledgeDocs: s.knowledgeDocs,
+            prompt: stepPrompt,
+          },
+          {
+            onDelta: (text) => writeSse(res, 'step.delta', { stepIndex: i, text }),
+            onTrace: (step) => writeSse(res, 'step.trace', { stepIndex: i, step }),
+            onCitation: (citation) => writeSse(res, 'step.citation', { stepIndex: i, citation }),
+          }
+        );
+
+        previousOutput = stepResult.outputText;
+        for (const t of stepResult.toolsUsed) totalToolsUsed.add(t);
+        totalToolCalls += stepResult.toolCallCount;
+        totalCitations += stepResult.citations.length;
+
+        writeSse(res, 'step.complete', {
+          stepIndex: i,
+          label,
+          agentName,
+          outputText: stepResult.outputText,
+          latencyMs: stepResult.latencyMs,
+          toolCallCount: stepResult.toolCallCount,
+          citations: stepResult.citations,
+          traceSteps: stepResult.traceSteps,
+        });
+      }
+
+      writeSse(res, 'workflow.complete', {
+        finalOutput: previousOutput,
+        totalLatencyMs: Date.now() - startedAt,
+        toolsUsed: Array.from(totalToolsUsed),
+        totalToolCalls,
+        totalCitations,
+      });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      console.error('[Workflow Run Error]', err);
+      writeSse(res, 'workflow.error', { message: formatted.message });
+    } finally {
+      res.end();
+    }
+  });
+
+  // Real Gemini multimodal PDF / document parser for Knowledge Base uploads
+  app.post('/api/knowledge/parse', async (req, res) => {
+    try {
+      const body = req.body as {
+        fileName?: unknown;
+        mimeType?: unknown;
+        dataBase64?: unknown;
+      };
+      const fileName = typeof body?.fileName === 'string' ? body.fileName.slice(0, 120) : 'document.pdf';
+      const mimeType = typeof body?.mimeType === 'string' ? body.mimeType : '';
+      const dataBase64 = typeof body?.dataBase64 === 'string' ? body.dataBase64.trim() : '';
+
+      if (!dataBase64) {
+        res.status(400).json({ error: '文件内容为空，请重新选择文件。' });
+        return;
+      }
+      if (mimeType !== 'application/pdf') {
+        res.status(400).json({ error: `服务端文档解析当前支持 PDF 格式，收到: ${mimeType || '未知类型'}` });
+        return;
+      }
+      if (dataBase64.length > 7_500_000) {
+        res.status(400).json({ error: 'PDF 文件过大，请上传 5 MB 以内的文档。' });
+        return;
+      }
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: [
+          {
+            type: 'document',
+            mime_type: 'application/pdf',
+            data: dataBase64,
+          },
+          {
+            type: 'text',
+            text: `请完整提取这份文档（${fileName}）的核心正文内容，整理为结构清晰的 Markdown（保留章节标题、列表和表格），不要添加无关寒暄或评论。如果内容很长，请尽量保留关键事实、数据、规则与结论。`,
+          },
+        ],
+        generation_config: {
+          thinking_level: 'low',
+        },
+        store: false,
+      });
+
+      const extracted = (interaction.output_text || '').trim();
+      if (!extracted) {
+        res.status(422).json({ error: '未能从该 PDF 中提取出可读文本，请确认文件未加密且包含文字或清晰扫描内容。' });
+        return;
+      }
+      const truncated = extracted.length > 20000;
+      res.json({
+        content: truncated ? extracted.slice(0, 20000) : extracted,
+        truncated,
+        originalLength: extracted.length,
+      });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      console.error('[Knowledge Parse Error]', err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // Real Gemini URL context extraction for Knowledge Base
+  app.post('/api/knowledge/fetch-url', async (req, res) => {
+    try {
+      const body = req.body as { url?: unknown };
+      const rawUrl = typeof body?.url === 'string' ? body.url.trim() : '';
+      if (!rawUrl || rawUrl.length > 2000) {
+        res.status(400).json({ error: '请输入有效的网页链接（最多 2000 字符）。' });
+        return;
+      }
+
+      let safeUrl: URL;
+      try {
+        safeUrl = validatePublicHttpUrl(rawUrl);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : '链接地址无效。' });
+        return;
+      }
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        tools: [{ type: 'url_context' }],
+        input: [
+          {
+            type: 'text',
+            text: `请读取以下公开网页链接的正文内容：\n${safeUrl.toString()}\n\n输出格式要求（严格遵守）：\n第一行输出：TITLE: <简洁准确的网页标题，不超过 60 字>\n第二行留空\n从第三行开始，提取并整理该网页的核心正文为结构清晰的 Markdown（保留章节标题、列表、关键数据与表格，忽略导航栏、页脚、广告和无关寒暄）。`,
+          },
+        ],
+        generation_config: {
+          thinking_level: 'low',
+        },
+        store: false,
+      });
+
+      const rawOutput = (interaction.output_text || '').trim();
+      if (!rawOutput) {
+        res.status(422).json({
+          error: '未能从该网页提取到有效正文，请确认链接可公开访问且不含登录墙。',
+        });
+        return;
+      }
+
+      let title = safeUrl.hostname;
+      let content = rawOutput;
+      const lines = rawOutput.split(/\r?\n/);
+      if (lines[0]?.toUpperCase().startsWith('TITLE:')) {
+        const extractedTitle = lines[0].slice(6).trim().slice(0, 120);
+        if (extractedTitle) title = extractedTitle;
+        content = lines.slice(1).join('\n').trim();
+      }
+      if (!content) content = rawOutput;
+
+      const headerNote = `> 来源链接：${safeUrl.toString()}\n\n`;
+      const fullContent = `${headerNote}${content}`;
+      const truncated = fullContent.length > 20000;
+      res.json({
+        title,
+        content: truncated ? fullContent.slice(0, 20000) : fullContent,
+        truncated,
+        sourceUrl: safeUrl.toString(),
+      });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      console.error('[Knowledge Fetch URL Error]', err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // Batch Agent Regression Evaluation runner (SSE)
+  app.post('/api/eval/run', async (req, res) => {
+    const body = req.body as {
+      agent?: Record<string, unknown>;
+      cases?: unknown;
+    };
+    const agent = body?.agent && typeof body.agent === 'object' ? body.agent : null;
+    const rawCases = Array.isArray(body?.cases) ? body.cases.slice(0, 25) : [];
+
+    if (!agent) {
+      res.status(400).json({ error: '缺少待评测的 Agent 配置。' });
+      return;
+    }
+    if (rawCases.length === 0) {
+      res.status(400).json({ error: '评测集至少需要包含 1 条测试用例。' });
+      return;
+    }
+
+    initSseHeaders(res);
+    let clientClosed = false;
+    req.on('close', () => {
+      clientClosed = true;
+    });
+
+    interface EvalResultRow {
+      caseId: string;
+      prompt: string;
+      expectedKeywords: string[];
+      matchedKeywords: string[];
+      missingKeywords: string[];
+      judgeCriteria: string;
+      actualOutput: string;
+      passed: boolean;
+      score: number;
+      reason: string;
+      latencyMs: number;
+      errorMessage: string;
+    }
+
+    const results: EvalResultRow[] = [];
+
+    try {
+      for (let i = 0; i < rawCases.length; i++) {
+        if (clientClosed) break;
+        const c = (rawCases[i] || {}) as Record<string, unknown>;
+        const caseId = typeof c.id === 'string' && c.id ? c.id.slice(0, 64) : `case_${i + 1}`;
+        const prompt = typeof c.prompt === 'string' ? c.prompt.trim().slice(0, 4000) : '';
+        const expectedKeywords = Array.isArray(c.expectedKeywords)
+          ? c.expectedKeywords
+              .map((k) => String(k || '').trim())
+              .filter(Boolean)
+              .slice(0, 12)
+          : [];
+        const judgeCriteria =
+          typeof c.judgeCriteria === 'string' ? c.judgeCriteria.trim().slice(0, 1000) : '';
+
+        if (!prompt) continue;
+
+        writeSse(res, 'case.start', { index: i, caseId, prompt: truncateStr(prompt, 120) });
+
+        let actualOutput = '';
+        let latencyMs = 0;
+        let errorMessage = '';
+        let matchedKeywords: string[] = [];
+        let missingKeywords: string[] = [];
+        let passed = false;
+        let score = 0;
+        let reason = '';
+
+        try {
+          const runResult = await executeAgentLoop({
+            model: agent.model,
+            thinkingLevel: agent.thinkingLevel,
+            systemInstruction: agent.systemInstruction,
+            enabledTools: agent.enabledTools,
+            customTools: agent.customTools,
+            knowledgeDocs: agent.knowledgeDocs,
+            prompt,
+          });
+          actualOutput = runResult.outputText;
+          latencyMs = runResult.latencyMs;
+
+          // 1) Deterministic keyword check
+          const lowerOut = actualOutput.toLowerCase();
+          for (const kw of expectedKeywords) {
+            if (lowerOut.includes(kw.toLowerCase())) matchedKeywords.push(kw);
+            else missingKeywords.push(kw);
+          }
+          const keywordPass = missingKeywords.length === 0;
+          const keywordScore =
+            expectedKeywords.length > 0
+              ? Math.round((matchedKeywords.length / expectedKeywords.length) * 100)
+              : 100;
+
+          // 2) Optional LLM-as-Judge rubric evaluation via structured JSON output
+          if (judgeCriteria) {
+            const judgeResp = await ai.interactions.create({
+              model: 'gemini-helium',
+              input: [
+                {
+                  type: 'text',
+                  text: [
+                    '你是一名客观严谨的 AI 输出评测专家。请仅根据评分标准评判 Agent 的实际回答是否合格。',
+                    `【用户问题】\n${prompt}`,
+                    `【Agent 实际输出】\n${actualOutput.slice(0, 6000)}`,
+                    `【评分标准】\n${judgeCriteria}`,
+                    expectedKeywords.length > 0
+                      ? `【必须包含的关键词参考】${expectedKeywords.join('、')}（未命中：${missingKeywords.join('、') || '无'}）`
+                      : '',
+                    '请给出 0-100 的整数评分（>= 70 视为通过）、是否通过的布尔值，以及一句简洁的中文评语（不超过 120 字）。',
+                  ]
+                    .filter(Boolean)
+                    .join('\n\n'),
+                },
+              ],
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: {
+                  type: 'object',
+                  properties: {
+                    pass: { type: 'boolean' },
+                    score: { type: 'number' },
+                    reason: { type: 'string' },
+                  },
+                  required: ['pass', 'score', 'reason'],
+                },
+              },
+              generation_config: {
+                thinking_level: 'low',
+              },
+              store: false,
+            });
+
+            let judgePass = keywordPass;
+            let judgeScore = keywordScore;
+            let judgeReason = '已完成模型评分。';
+            try {
+              const parsed = JSON.parse((judgeResp.output_text || '{}').trim()) as {
+                pass?: unknown;
+                score?: unknown;
+                reason?: unknown;
+              };
+              if (typeof parsed.pass === 'boolean') judgePass = parsed.pass;
+              if (typeof parsed.score === 'number' && Number.isFinite(parsed.score)) {
+                judgeScore = Math.max(0, Math.min(100, Math.round(parsed.score)));
+              }
+              if (typeof parsed.reason === 'string' && parsed.reason.trim()) {
+                judgeReason = parsed.reason.trim().slice(0, 200);
+              }
+            } catch {
+              judgeReason = '模型评分返回格式异常，已回退为关键词校验结果。';
+            }
+
+            passed = keywordPass && judgePass;
+            score = expectedKeywords.length > 0 ? Math.round((keywordScore + judgeScore) / 2) : judgeScore;
+            reason =
+              missingKeywords.length > 0
+                ? `缺少关键词：${missingKeywords.join('、')}；${judgeReason}`
+                : judgeReason;
+          } else {
+            passed = keywordPass;
+            score = keywordScore;
+            reason =
+              expectedKeywords.length === 0
+                ? '已正常返回响应（未配置关键词或评分标准）。'
+                : keywordPass
+                  ? `已全部命中 ${expectedKeywords.length} 个期望关键词。`
+                  : `缺少关键词：${missingKeywords.join('、')}。`;
+          }
+        } catch (err) {
+          const formatted = formatGeminiError(err);
+          errorMessage = formatted.message;
+          passed = false;
+          score = 0;
+          reason = `执行失败：${errorMessage}`;
+        }
+
+        const row: EvalResultRow = {
+          caseId,
+          prompt: truncateStr(prompt, 400),
+          expectedKeywords,
+          matchedKeywords,
+          missingKeywords,
+          judgeCriteria: truncateStr(judgeCriteria, 300),
+          actualOutput: truncateStr(actualOutput, 1200),
+          passed,
+          score,
+          reason: truncateStr(reason, 240),
+          latencyMs,
+          errorMessage: truncateStr(errorMessage, 300),
+        };
+        results.push(row);
+        writeSse(res, 'case.done', { index: i, result: row });
+      }
+
+      if (!clientClosed) {
+        const totalCases = results.length;
+        const passedCases = results.filter((r) => r.passed).length;
+        const passRate = totalCases > 0 ? Math.round((passedCases / totalCases) * 1000) / 10 : 0;
+        const avgLatencyMs =
+          totalCases > 0
+            ? Math.round(results.reduce((sum, r) => sum + r.latencyMs, 0) / totalCases)
+            : 0;
+        writeSse(res, 'eval.complete', {
+          totalCases,
+          passedCases,
+          passRate,
+          avgLatencyMs,
+          results,
+        });
+      }
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      console.error('[Eval Run Error]', err);
+      writeSse(res, 'eval.error', { message: formatted.message });
+    } finally {
+      if (!res.writableEnded) res.end();
+    }
+  });
+
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) res.sendFile(indexFile);
+      else res.status(404).send('Build output not found.');
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

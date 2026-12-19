@@ -1,0 +1,885 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import {
+  BookOpen,
+  Check,
+  Copy,
+  ExternalLink,
+  PanelRightClose,
+  PanelRightOpen,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Send,
+  Settings2,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  AgentConfig,
+  ChatMessage,
+  CitationItem,
+  ConversationSummary,
+  KnowledgeCitation,
+  KnowledgeDoc,
+  TraceStep,
+} from '../types/agent';
+import { CATEGORY_LABELS, TOOL_NAME_MAP } from '../lib/toolsCatalog';
+import { highlightSegments } from '../lib/kbRetrieval';
+import { AgentAvatar } from './AgentAvatar';
+
+export interface StreamingDraft {
+  content: string;
+  model: string;
+  traceSteps: TraceStep[];
+  citations: CitationItem[];
+  knowledgeCitations: KnowledgeCitation[];
+}
+
+interface PlaygroundViewProps {
+  agents: AgentConfig[];
+  knowledgeDocs: KnowledgeDoc[];
+  conversations: ConversationSummary[];
+  activeAgentId: string | null;
+  activeConversationId: string | null;
+  messages: ChatMessage[];
+  loadingMessages: boolean;
+  sending: boolean;
+  streamingDraft: StreamingDraft | null;
+  chatError: string;
+  onSelectAgent: (agentId: string) => void;
+  onSelectConversation: (conversationId: string) => void;
+  onNewConversation: () => void;
+  onDeleteConversation: (conversationId: string) => void;
+  onSendMessage: (text: string) => Promise<void>;
+  onStopGeneration: () => void;
+  onEditAndResend: (messageId: string, newText: string) => Promise<void>;
+  onRetryLastResponse: () => Promise<void>;
+  onEditAgent: (agent: AgentConfig) => void;
+  onGoToAgents: () => void;
+}
+
+const TRACE_LABEL_MAP: Record<TraceStep['kind'], string> = {
+  thought: '推理摘要',
+  search: '搜索调用',
+  url: '网页读取',
+  tool_call: '函数调用',
+  tool_result: '函数返回',
+};
+
+export function PlaygroundView({
+  agents,
+  knowledgeDocs,
+  conversations,
+  activeAgentId,
+  activeConversationId,
+  messages,
+  loadingMessages,
+  sending,
+  streamingDraft,
+  chatError,
+  onSelectAgent,
+  onSelectConversation,
+  onNewConversation,
+  onDeleteConversation,
+  onSendMessage,
+  onStopGeneration,
+  onEditAndResend,
+  onRetryLastResponse,
+  onEditAgent,
+  onGoToAgents,
+}: PlaygroundViewProps) {
+  const [input, setInput] = useState('');
+  const [traceOpen, setTraceOpen] = useState(true);
+  const [selectedMsgId, setSelectedMsgId] = useState<string | null>(null);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editingText, setEditingText] = useState('');
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  const activeAgent = useMemo(
+    () => agents.find((a) => a.id === activeAgentId) || agents[0] || null,
+    [agents, activeAgentId]
+  );
+
+  const attachedDocs = useMemo(() => {
+    if (!activeAgent) return [];
+    const set = new Set(activeAgent.knowledgeIds);
+    return knowledgeDocs.filter((d) => set.has(d.id));
+  }, [activeAgent, knowledgeDocs]);
+
+  const assistantMessages = useMemo(
+    () => messages.filter((m) => m.role === 'assistant'),
+    [messages]
+  );
+
+  const lastMessageId = messages[messages.length - 1]?.id || null;
+  const hasUserMessage = messages.some((m) => m.role === 'user');
+
+  const inspectedMessage = useMemo(() => {
+    if (sending && streamingDraft) return null;
+    if (selectedMsgId) {
+      const found = assistantMessages.find((m) => m.id === selectedMsgId);
+      if (found) return found;
+    }
+    return assistantMessages[assistantMessages.length - 1] || null;
+  }, [assistantMessages, selectedMsgId, sending, streamingDraft]);
+
+  const liveTraceSteps =
+    sending && streamingDraft ? streamingDraft.traceSteps : inspectedMessage?.traceSteps || [];
+  const liveKbCitations =
+    sending && streamingDraft
+      ? streamingDraft.knowledgeCitations
+      : inspectedMessage?.knowledgeCitations || [];
+  const traceSubtitle =
+    sending && streamingDraft
+      ? `${streamingDraft.model} · 实时执行中`
+      : inspectedMessage
+        ? `${inspectedMessage.model} · ${inspectedMessage.latencyMs} ms`
+        : '点击任意回复查看步骤详情';
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages.length, sending, streamingDraft?.content]);
+
+  const handleCopy = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedMsgId(id);
+      setTimeout(() => setCopiedMsgId((prev) => (prev === id ? null : prev)), 1500);
+    } catch {
+      // Clipboard unavailable in restricted context
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = input.trim();
+    if (!trimmed || sending || !activeAgent) return;
+    setInput('');
+    setSelectedMsgId(null);
+    await onSendMessage(trimmed);
+  };
+
+  const handleConfirmEdit = async (messageId: string) => {
+    const trimmed = editingText.trim();
+    if (!trimmed || sending) return;
+    setEditingMsgId(null);
+    setEditingText('');
+    setSelectedMsgId(null);
+    await onEditAndResend(messageId, trimmed);
+  };
+
+  if (agents.length === 0) {
+    return (
+      <div className="p-8 max-w-2xl mx-auto">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-10 text-center">
+          <h3 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+            请先创建一个 Agent
+          </h3>
+          <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
+            前往「我的 Agent」新建或一键导入模板，即可在此进行多轮流式对话调试与执行轨迹审查。
+          </p>
+          <button
+            type="button"
+            onClick={onGoToAgents}
+            className="mt-5 px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors"
+          >
+            前往 Agent 工坊
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const tracePanelContent = (
+    <div className="flex flex-col h-full">
+      <div className="px-4 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2 shrink-0">
+        <div className="min-w-0">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">执行轨迹</h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate tabular-nums">
+            {traceSubtitle}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setTraceOpen(false)}
+          aria-label="关闭轨迹面板"
+          className="xl:hidden p-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        {attachedDocs.length > 0 && (
+          <div className="pb-3 border-b border-slate-200 dark:border-slate-800">
+            <p className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
+              当前挂载知识库
+            </p>
+            <ul className="space-y-1">
+              {attachedDocs.map((doc) => (
+                <li key={doc.id} className="text-xs text-slate-700 dark:text-slate-300 truncate">
+                  {doc.title} ·{' '}
+                  <span className="tabular-nums text-slate-500 dark:text-slate-400">
+                    {doc.charCount} 字
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {liveKbCitations.length > 0 && (
+          <div className="pb-3 border-b border-slate-200 dark:border-slate-800 space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-slate-700 dark:text-slate-300 inline-flex items-center gap-1.5">
+                <BookOpen className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                <span>检索命中片段</span>
+              </span>
+              <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                {liveKbCitations.length} 段
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              {liveKbCitations.map((kc) => (
+                <div
+                  key={kc.snippetId}
+                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md px-2.5 py-2 text-[11px]"
+                >
+                  <div className="flex items-center justify-between gap-2 text-slate-800 dark:text-slate-200">
+                    <span className="font-mono font-semibold text-amber-700 dark:text-amber-400 shrink-0">
+                      [{kc.snippetId}]
+                    </span>
+                    <span className="truncate flex-1">{kc.docTitle}</span>
+                    <span className="font-mono text-slate-400 tabular-nums shrink-0">
+                      {kc.score}
+                    </span>
+                  </div>
+                  {kc.heading && (
+                    <div className="text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                      § {kc.heading}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {!sending && !inspectedMessage ? (
+          <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+            发送消息后，这里会实时流式展示模型推理摘要、工具调用参数、返回结果与网页来源。
+          </p>
+        ) : liveTraceSteps.length === 0 ? (
+          <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+            {sending
+              ? '正在等待模型输出推理或工具调用步骤...'
+              : '本次回复未产生额外的推理摘要或工具调用步骤。'}
+          </p>
+        ) : (
+          <div className="space-y-3">
+            {liveTraceSteps.map((step, idx) => (
+              <div
+                key={`${idx}-${step.kind}`}
+                className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-3"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                    {step.title}
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400 shrink-0">
+                    {TRACE_LABEL_MAP[step.kind]}
+                  </span>
+                </div>
+                <pre className="mt-2 text-[11px] font-mono text-slate-600 dark:text-slate-300 whitespace-pre-wrap break-words leading-relaxed max-h-40 overflow-y-auto">
+                  {step.detail}
+                </pre>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="h-[calc(100vh-4rem)] flex overflow-hidden bg-slate-50 dark:bg-slate-950 relative">
+      {/* Left Conversation History Pane */}
+      <aside className="hidden md:flex w-60 xl:w-64 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex-col shrink-0">
+        <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 space-y-3">
+          <label className="block text-xs font-medium text-slate-500 dark:text-slate-400">
+            当前调试 Agent
+          </label>
+          <select
+            value={activeAgent?.id || ''}
+            onChange={(e) => onSelectAgent(e.target.value)}
+            className="w-full px-2.5 py-2 text-sm font-medium bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+          >
+            {agents.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={onNewConversation}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>新建对话</span>
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-2 space-y-1">
+          {conversations.length === 0 ? (
+            <p className="px-3 py-4 text-xs text-slate-400 dark:text-slate-500 text-center">
+              暂无历史对话，发送首条消息后自动保存。
+            </p>
+          ) : (
+            conversations.map((conv) => {
+              const active = conv.id === activeConversationId;
+              return (
+                <div
+                  key={conv.id}
+                  className={`group flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-900 dark:text-blue-200'
+                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                  }`}
+                  onClick={() => onSelectConversation(conv.id)}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium truncate">{conv.title}</div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {conv.agentName} ·{' '}
+                      <span className="tabular-nums">{conv.messageCount} 条</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDeleteConversation(conv.id);
+                    }}
+                    title="删除对话"
+                    aria-label={`删除对话 ${conv.title}`}
+                    className="opacity-0 group-hover:opacity-100 p-1 text-slate-400 hover:text-red-700 dark:hover:text-red-400 transition-opacity shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </aside>
+
+      {/* Center Chat Viewport */}
+      <div className="flex-1 flex flex-col min-w-0 bg-white dark:bg-slate-950">
+        {activeAgent && (
+          <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4 shrink-0">
+            <div className="flex items-center gap-3 min-w-0">
+              <AgentAvatar name={activeAgent.name} avatarKey={activeAgent.avatarKey} size="sm" />
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                    {activeAgent.name}
+                  </span>
+                  <span className="hidden sm:inline text-xs text-slate-400">·</span>
+                  <span className="hidden sm:inline text-xs font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                    {activeAgent.model}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                  {CATEGORY_LABELS[activeAgent.category]}
+                  <span className="mx-1.5" aria-hidden="true">·</span>
+                  <span className="tabular-nums">{activeAgent.enabledTools.length} 项工具</span>
+                  {attachedDocs.length > 0 && (
+                    <>
+                      <span className="mx-1.5" aria-hidden="true">·</span>
+                      <span className="tabular-nums">{attachedDocs.length} 篇知识文档</span>
+                    </>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => onEditAgent(activeAgent)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+              >
+                <Settings2 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">配置</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTraceOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+              >
+                {traceOpen ? (
+                  <PanelRightClose className="w-3.5 h-3.5" />
+                ) : (
+                  <PanelRightOpen className="w-3.5 h-3.5" />
+                )}
+                <span className="hidden sm:inline">轨迹</span>
+                {liveTraceSteps.length > 0 && (
+                  <span className="font-mono text-[11px] text-blue-700 dark:text-blue-400 tabular-nums">
+                    ({liveTraceSteps.length})
+                  </span>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="flex-1 overflow-y-auto px-5 py-6">
+          {loadingMessages ? (
+            <div className="max-w-3xl mx-auto space-y-4">
+              <div className="h-14 bg-slate-100 dark:bg-slate-800 rounded-xl w-2/3 ml-auto animate-pulse" />
+              <div className="h-24 bg-slate-100 dark:bg-slate-800 rounded-xl w-4/5 animate-pulse" />
+            </div>
+          ) : messages.length === 0 && !sending ? (
+            <div className="max-w-2xl mx-auto pt-8 text-center">
+              {activeAgent && (
+                <>
+                  <div className="flex justify-center">
+                    <AgentAvatar
+                      name={activeAgent.name}
+                      avatarKey={activeAgent.avatarKey}
+                      size="lg"
+                    />
+                  </div>
+                  <h3 className="mt-4 text-lg font-semibold text-slate-900 dark:text-slate-100">
+                    {activeAgent.name}
+                  </h3>
+                  <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed max-w-lg mx-auto">
+                    {activeAgent.description || '发送一条消息开始流式调试当前智能体。'}
+                  </p>
+                  {activeAgent.enabledTools.length > 0 && (
+                    <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+                      已启用：
+                      {activeAgent.enabledTools.map((id) => TOOL_NAME_MAP[id] || id).join(' · ')}
+                    </p>
+                  )}
+
+                  {activeAgent.starterPrompts.length > 0 && (
+                    <div className="mt-8 grid grid-cols-1 sm:grid-cols-2 gap-3 text-left">
+                      {activeAgent.starterPrompts.map((prompt, idx) => (
+                        <button
+                          key={`${idx}-${prompt}`}
+                          type="button"
+                          onClick={() => void onSendMessage(prompt)}
+                          className="p-3.5 text-sm text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl hover:border-blue-300 dark:hover:border-blue-700 hover:bg-blue-50/40 dark:hover:bg-blue-950/40 transition-colors leading-relaxed"
+                        >
+                          {prompt}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="max-w-3xl mx-auto space-y-6">
+              {messages.map((msg) => {
+                const isUser = msg.role === 'user';
+                const isInspected = !isUser && !sending && inspectedMessage?.id === msg.id;
+                const isLastMessage = msg.id === lastMessageId;
+                const isEditing = editingMsgId === msg.id;
+
+                if (isUser) {
+                  return (
+                    <div key={msg.id} className="group flex flex-col items-end gap-1.5">
+                      {isEditing ? (
+                        <div className="w-full max-w-[85%] bg-white dark:bg-slate-900 border border-blue-400 dark:border-blue-600 rounded-xl p-3 space-y-2.5">
+                          <textarea
+                            rows={3}
+                            value={editingText}
+                            onChange={(e) => setEditingText(e.target.value)}
+                            className="w-full text-sm bg-transparent text-slate-900 dark:text-slate-100 focus:outline-none resize-y leading-relaxed"
+                          />
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingMsgId(null);
+                                setEditingText('');
+                              }}
+                              className="px-3 py-1 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!editingText.trim() || sending}
+                              onClick={() => void handleConfirmEdit(msg.id)}
+                              className="px-3 py-1 text-xs font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 disabled:opacity-50"
+                            >
+                              保存并重发
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="max-w-[82%] px-4 py-3 text-sm leading-relaxed text-white bg-blue-700 rounded-2xl rounded-tr-sm whitespace-pre-wrap">
+                            {msg.content}
+                          </div>
+                          {!sending && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingMsgId(msg.id);
+                                setEditingText(msg.content);
+                              }}
+                              className="opacity-0 group-hover:opacity-100 focus:opacity-100 inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 transition-opacity"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              <span>编辑重发</span>
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                }
+
+                return (
+                  <div
+                    key={msg.id}
+                    onClick={() => setSelectedMsgId(msg.id)}
+                    className={`rounded-xl border p-5 transition-colors cursor-pointer ${
+                      isInspected
+                        ? 'border-blue-200 dark:border-blue-800 bg-blue-50/20 dark:bg-blue-950/25'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-100 dark:border-slate-800">
+                      <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5 flex-wrap">
+                        <span className="font-medium text-slate-700 dark:text-slate-200">
+                          {activeAgent?.name || 'Agent'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono">{msg.model}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">{msg.latencyMs} ms</span>
+                        {msg.traceSteps.length > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="tabular-nums">{msg.traceSteps.length} 步轨迹</span>
+                          </>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0">
+                        {isLastMessage && !sending && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void onRetryLastResponse();
+                            }}
+                            className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>重新生成</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleCopy(msg.id, msg.content);
+                          }}
+                          className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+                        >
+                          {copiedMsgId === msg.id ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
+                              <span className="text-emerald-700 dark:text-emerald-400">已复制</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>复制</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="agent-markdown break-words">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
+                    </div>
+
+                    {msg.knowledgeCitations && msg.knowledgeCitations.length > 0 && (
+                      <div
+                        className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5">
+                          <BookOpen className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                          <span>知识库引用片段（{msg.knowledgeCitations.length}）</span>
+                        </p>
+                        <div className="space-y-2">
+                          {msg.knowledgeCitations.map((kc) => (
+                            <details
+                              key={`${msg.id}-${kc.snippetId}`}
+                              className="group bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg"
+                            >
+                              <summary className="px-3 py-2 cursor-pointer flex flex-wrap items-center gap-2 text-xs select-none">
+                                <span className="font-mono font-semibold text-amber-700 dark:text-amber-400">
+                                  [{kc.snippetId}]
+                                </span>
+                                <span className="font-medium text-slate-800 dark:text-slate-200">
+                                  《{kc.docTitle}》
+                                </span>
+                                {kc.heading && (
+                                  <span className="text-slate-500 dark:text-slate-400">
+                                    § {kc.heading}
+                                  </span>
+                                )}
+                                <span className="ml-auto font-mono text-[11px] text-slate-400 tabular-nums">
+                                  相关度 {kc.score}
+                                </span>
+                              </summary>
+                              <div className="px-3 pb-3 pt-1 border-t border-slate-200/70 dark:border-slate-700 space-y-2">
+                                {kc.matchedTerms.length > 0 && (
+                                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                    命中词：{kc.matchedTerms.join(' · ')}
+                                  </p>
+                                )}
+                                <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-200 whitespace-pre-wrap break-words">
+                                  {highlightSegments(kc.content, kc.matchedTerms).map((seg, i) =>
+                                    seg.hit ? (
+                                      <mark
+                                        key={i}
+                                        className="bg-amber-200/80 dark:bg-amber-500/30 text-slate-900 dark:text-amber-100 rounded px-0.5 font-medium"
+                                      >
+                                        {seg.text}
+                                      </mark>
+                                    ) : (
+                                      <span key={i}>{seg.text}</span>
+                                    )
+                                  )}
+                                </p>
+                              </div>
+                            </details>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {msg.citations.length > 0 && (
+                      <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800">
+                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-2">
+                          来源引用
+                        </p>
+                        <ul className="space-y-1">
+                          {msg.citations.map((cit, idx) => (
+                            <li key={`${cit.url}-${idx}`}>
+                              <a
+                                href={cit.url}
+                                target="_blank"
+                                rel="noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                className="inline-flex items-center gap-1.5 text-xs text-blue-700 dark:text-blue-400 hover:underline break-all"
+                              >
+                                <ExternalLink className="w-3 h-3 shrink-0" />
+                                <span>{cit.title || cit.url}</span>
+                              </a>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {/* Live Streaming Assistant Bubble */}
+              {sending && streamingDraft && (
+                <div className="rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/20 dark:bg-blue-950/25 p-5">
+                  <div className="flex items-center gap-2 pb-3 mb-3 border-b border-blue-100 dark:border-blue-900 text-xs text-blue-800 dark:text-blue-300">
+                    <span className="font-medium">{activeAgent?.name || 'Agent'}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono">{streamingDraft.model}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {streamingDraft.content ? '正在流式生成...' : '正在推理与调度工具...'}
+                    </span>
+                  </div>
+
+                  {streamingDraft.content ? (
+                    <div className="agent-markdown break-words">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                        {streamingDraft.content}
+                      </ReactMarkdown>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="h-3.5 bg-slate-200/80 dark:bg-slate-800 rounded w-3/4 animate-pulse" />
+                      <div className="h-3.5 bg-slate-200/80 dark:bg-slate-800 rounded w-1/2 animate-pulse" />
+                    </div>
+                  )}
+
+                  {streamingDraft.knowledgeCitations.length > 0 && (
+                    <div className="mt-4 pt-3 border-t border-blue-100 dark:border-blue-900 space-y-2">
+                      <p className="text-xs font-medium text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5">
+                        <BookOpen className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                        <span>已检索引用片段（{streamingDraft.knowledgeCitations.length}）</span>
+                      </p>
+                      <div className="space-y-1.5">
+                        {streamingDraft.knowledgeCitations.map((kc) => (
+                          <details
+                            key={`stream-${kc.snippetId}`}
+                            className="bg-white/70 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 rounded-lg"
+                          >
+                            <summary className="px-3 py-1.5 cursor-pointer flex flex-wrap items-center gap-2 text-xs select-none">
+                              <span className="font-mono font-semibold text-amber-700 dark:text-amber-400">
+                                [{kc.snippetId}]
+                              </span>
+                              <span className="font-medium text-slate-800 dark:text-slate-200">
+                                《{kc.docTitle}》
+                              </span>
+                              {kc.heading && (
+                                <span className="text-slate-500 dark:text-slate-400">
+                                  § {kc.heading}
+                                </span>
+                              )}
+                            </summary>
+                            <p className="px-3 pb-2.5 pt-1 border-t border-slate-200/70 dark:border-slate-700 text-xs leading-relaxed text-slate-700 dark:text-slate-200 whitespace-pre-wrap break-words">
+                              {highlightSegments(kc.content, kc.matchedTerms).map((seg, i) =>
+                                seg.hit ? (
+                                  <mark
+                                    key={i}
+                                    className="bg-amber-200/80 dark:bg-amber-500/30 text-slate-900 dark:text-amber-100 rounded px-0.5 font-medium"
+                                  >
+                                    {seg.text}
+                                  </mark>
+                                ) : (
+                                  <span key={i}>{seg.text}</span>
+                                )
+                              )}
+                            </p>
+                          </details>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {streamingDraft.citations.length > 0 && (
+                    <div className="mt-4 pt-3 border-t border-blue-100 dark:border-blue-900">
+                      <p className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-2">
+                        实时捕获来源
+                      </p>
+                      <ul className="space-y-1">
+                        {streamingDraft.citations.map((cit, idx) => (
+                          <li key={`${cit.url}-${idx}`}>
+                            <a
+                              href={cit.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1.5 text-xs text-blue-700 dark:text-blue-400 hover:underline break-all"
+                            >
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                              <span>{cit.title || cit.url}</span>
+                            </a>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {chatError && (
+                <div className="p-4 text-sm text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-xl flex items-center justify-between gap-4">
+                  <span>{chatError}</span>
+                  {hasUserMessage && !sending && (
+                    <button
+                      type="button"
+                      onClick={() => void onRetryLastResponse()}
+                      className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 rounded-md hover:bg-red-50 dark:hover:bg-red-950 whitespace-nowrap shrink-0"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>重试</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div ref={bottomRef} />
+            </div>
+          )}
+        </div>
+
+        <form
+          onSubmit={handleSubmit}
+          className="px-5 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 shrink-0"
+        >
+          <div className="max-w-3xl mx-auto flex items-end gap-3">
+            <textarea
+              rows={2}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSubmit(e);
+                }
+              }}
+              placeholder="输入任务或问题（Enter 发送，Shift + Enter 换行）"
+              className="flex-1 px-3.5 py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-none"
+            />
+            {sending ? (
+              <button
+                type="button"
+                onClick={onStopGeneration}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-900 rounded-xl hover:bg-red-100 dark:hover:bg-red-900/60 transition-colors whitespace-nowrap shrink-0 h-11"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+                <span>停止生成</span>
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!input.trim()}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium text-white bg-blue-700 rounded-xl hover:bg-blue-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 h-11"
+              >
+                <Send className="w-4 h-4" />
+                <span>发送</span>
+              </button>
+            )}
+          </div>
+        </form>
+      </div>
+
+      {/* Desktop Trace Sidebar */}
+      {traceOpen && (
+        <aside className="hidden xl:flex w-80 border-l border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 flex-col shrink-0">
+          {tracePanelContent}
+        </aside>
+      )}
+
+      {/* Mobile/Tablet Trace Drawer */}
+      {traceOpen && (
+        <div className="xl:hidden fixed inset-0 z-40 flex justify-end">
+          <div
+            className="fixed inset-0 bg-slate-900/25 dark:bg-black/60"
+            onClick={() => setTraceOpen(false)}
+            aria-hidden="true"
+          />
+          <aside className="relative w-80 max-w-[90vw] h-full bg-slate-50 dark:bg-slate-950 border-l border-slate-200 dark:border-slate-800 z-10 shadow-xl">
+            {tracePanelContent}
+          </aside>
+        </div>
+      )}
+    </div>
+  );
+}

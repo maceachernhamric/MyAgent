@@ -1,0 +1,511 @@
+import { useMemo, useState } from 'react';
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { CheckCircle2, Search, Trash2, X, XCircle } from 'lucide-react';
+import { RunLog } from '../types/agent';
+import { TOOL_NAME_MAP } from '../lib/toolsCatalog';
+import { getMillis } from '../lib/firestoreService';
+
+interface RunsViewProps {
+  runs: RunLog[];
+  loading: boolean;
+  isDark: boolean;
+  onDeleteRun: (runId: string) => Promise<void>;
+}
+
+function formatDateTime(run: RunLog): string {
+  const ms = getMillis(run.createdAt);
+  if (!ms) return '—';
+  return new Intl.DateTimeFormat('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(new Date(ms));
+}
+
+function formatShortTime(run: RunLog): string {
+  const ms = getMillis(run.createdAt);
+  if (!ms) return '—';
+  return new Intl.DateTimeFormat('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date(ms));
+}
+
+function formatDayKey(ms: number): string {
+  const d = new Date(ms);
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${m}/${day}`;
+}
+
+export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) {
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'success' | 'error'>('all');
+  const [selectedRun, setSelectedRun] = useState<RunLog | null>(null);
+
+  const chartGridColor = isDark ? '#1e293b' : '#e2e8f0';
+  const chartTickColor = isDark ? '#94a3b8' : '#64748b';
+  const chartStrokeColor = isDark ? '#60a5fa' : '#1d4ed8';
+  const tooltipBg = isDark ? '#1e293b' : '#0f172a';
+  const tooltipBorder = isDark ? '1px solid #334155' : 'none';
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return runs.filter((run) => {
+      if (statusFilter !== 'all' && run.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        run.agentName.toLowerCase().includes(q) ||
+        run.promptPreview.toLowerCase().includes(q) ||
+        run.outputPreview.toLowerCase().includes(q)
+      );
+    });
+  }, [runs, search, statusFilter]);
+
+  const stats = useMemo(() => {
+    const total = runs.length;
+    const successCount = runs.filter((r) => r.status === 'success').length;
+    const successRate = total > 0 ? Math.round((successCount / total) * 1000) / 10 : 0;
+    const avgLatency =
+      total > 0 ? Math.round(runs.reduce((sum, r) => sum + (r.latencyMs || 0), 0) / total) : 0;
+    const totalTools = runs.reduce((sum, r) => sum + (r.toolCallCount || 0), 0);
+    return { total, successCount, successRate, avgLatency, totalTools };
+  }, [runs]);
+
+  const latencySeries = useMemo(() => {
+    return [...runs]
+      .sort((a, b) => getMillis(a.createdAt) - getMillis(b.createdAt))
+      .slice(-24)
+      .map((run, idx) => ({
+        idx: idx + 1,
+        time: formatShortTime(run),
+        latencyMs: run.latencyMs || 0,
+        agent: run.agentName,
+      }));
+  }, [runs]);
+
+  const dailySeries = useMemo(() => {
+    const map = new Map<string, { day: string; success: number; error: number; sortKey: number }>();
+    for (const run of runs) {
+      const ms = getMillis(run.createdAt) || Date.now();
+      const key = formatDayKey(ms);
+      const entry = map.get(key) || { day: key, success: 0, error: 0, sortKey: ms };
+      if (run.status === 'success') entry.success += 1;
+      else entry.error += 1;
+      map.set(key, entry);
+    }
+    return Array.from(map.values())
+      .sort((a, b) => a.sortKey - b.sortKey)
+      .slice(-14)
+      .map((item) => {
+        const sum = item.success + item.error;
+        return {
+          ...item,
+          rate: sum > 0 ? Math.round((item.success / sum) * 100) : 0,
+        };
+      });
+  }, [runs]);
+
+  return (
+    <div className="p-6 lg:p-8 max-w-7xl mx-auto w-full space-y-6">
+      {/* Compact Summary Row */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800 overflow-hidden">
+        <div className="px-5 py-4">
+          <p className="text-xs text-slate-500 dark:text-slate-400">累计运行次数</p>
+          <p className="mt-1 text-2xl font-semibold font-mono text-slate-900 dark:text-slate-100 tabular-nums">
+            {stats.total}
+          </p>
+        </div>
+        <div className="px-5 py-4">
+          <p className="text-xs text-slate-500 dark:text-slate-400">执行成功率</p>
+          <p className="mt-1 text-2xl font-semibold font-mono text-slate-900 dark:text-slate-100 tabular-nums">
+            {stats.total > 0 ? `${stats.successRate}%` : '—'}
+          </p>
+        </div>
+        <div className="px-5 py-4">
+          <p className="text-xs text-slate-500 dark:text-slate-400">平均响应耗时</p>
+          <p className="mt-1 text-2xl font-semibold font-mono text-slate-900 dark:text-slate-100 tabular-nums">
+            {stats.avgLatency}{' '}
+            <span className="text-xs font-normal text-slate-500 dark:text-slate-400">ms</span>
+          </p>
+        </div>
+        <div className="px-5 py-4">
+          <p className="text-xs text-slate-500 dark:text-slate-400">累计工具调用</p>
+          <p className="mt-1 text-2xl font-semibold font-mono text-slate-900 dark:text-slate-100 tabular-nums">
+            {stats.totalTools}
+          </p>
+        </div>
+      </div>
+
+      {/* Real Observability Trend Charts */}
+      {!loading && runs.length > 0 && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          {/* Latency Trend AreaChart */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  响应耗时趋势
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                  最近 {latencySeries.length} 次执行耗时（ms）
+                </p>
+              </div>
+              <span className="text-xs font-mono text-blue-700 dark:text-blue-400 tabular-nums">
+                均值 {stats.avgLatency} ms
+              </span>
+            </div>
+            <div className="h-52 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={latencySeries} margin={{ top: 6, right: 12, left: -12, bottom: 0 }}>
+                  <defs>
+                    <linearGradient id="latencyFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor={chartStrokeColor} stopOpacity={0.22} />
+                      <stop offset="95%" stopColor={chartStrokeColor} stopOpacity={0.01} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" stroke={chartGridColor} vertical={false} />
+                  <XAxis
+                    dataKey="time"
+                    tick={{ fontSize: 11, fill: chartTickColor }}
+                    axisLine={{ stroke: chartGridColor }}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    tick={{ fontSize: 11, fill: chartTickColor }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: tooltipBg,
+                      border: tooltipBorder,
+                      borderRadius: '8px',
+                      color: '#f8fafc',
+                      fontSize: '12px',
+                    }}
+                    itemStyle={{ color: '#93c5fd' }}
+                    formatter={(val) => [`${val} ms`, '耗时']}
+                    labelFormatter={(_, payload) => {
+                      const row = payload?.[0]?.payload as { agent?: string; time?: string } | undefined;
+                      return row ? `${row.agent} · ${row.time}` : '';
+                    }}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="latencyMs"
+                    stroke={chartStrokeColor}
+                    strokeWidth={2}
+                    fillOpacity={1}
+                    fill="url(#latencyFill)"
+                    activeDot={{ r: 4, fill: chartStrokeColor }}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+
+          {/* Daily Volume & Success/Error Stacked BarChart */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  每日调用与成功率
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                  按日期聚合 · 成功与失败分布
+                </p>
+              </div>
+              <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
+                <span className="inline-flex items-center gap-1">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-emerald-600 inline-block" />
+                  成功
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-red-600 inline-block" />
+                  失败
+                </span>
+              </div>
+            </div>
+            <div className="h-52 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={dailySeries} margin={{ top: 6, right: 12, left: -12, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke={chartGridColor} vertical={false} />
+                  <XAxis
+                    dataKey="day"
+                    tick={{ fontSize: 11, fill: chartTickColor }}
+                    axisLine={{ stroke: chartGridColor }}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    allowDecimals={false}
+                    tick={{ fontSize: 11, fill: chartTickColor }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: tooltipBg,
+                      border: tooltipBorder,
+                      borderRadius: '8px',
+                      color: '#f8fafc',
+                      fontSize: '12px',
+                    }}
+                    formatter={(val, name) => [val, name === 'success' ? '成功' : '失败']}
+                    labelFormatter={(_, payload) => {
+                      const row = payload?.[0]?.payload as { day?: string; rate?: number } | undefined;
+                      return row ? `${row.day} · 成功率 ${row.rate}%` : '';
+                    }}
+                  />
+                  <Bar dataKey="success" stackId="runs" fill="#059669" radius={[0, 0, 0, 0]} maxBarSize={36} />
+                  <Bar dataKey="error" stackId="runs" fill="#dc2626" radius={[4, 4, 0, 0]} maxBarSize={36} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Filters */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg self-start">
+          {[
+            { value: 'all' as const, label: '全部状态' },
+            { value: 'success' as const, label: '成功' },
+            { value: 'error' as const, label: '失败' },
+          ].map((tab) => (
+            <button
+              key={tab.value}
+              type="button"
+              onClick={() => setStatusFilter(tab.value)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                statusFilter === tab.value
+                  ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="relative w-full sm:w-72">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="搜索 Agent 或输入摘要..."
+            className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+          />
+        </div>
+      </div>
+
+      {/* High-Density Table */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+        {loading ? (
+          <div className="p-6 space-y-3">
+            {[1, 2, 3, 4].map((i) => (
+              <div
+                key={i}
+                className="h-10 bg-slate-100 dark:bg-slate-800 rounded animate-pulse"
+              />
+            ))}
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className="p-10 text-center">
+            <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+              {runs.length === 0 ? '暂无运行记录' : '没有符合条件的运行记录'}
+            </p>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {runs.length === 0
+                ? '前往「对话调试」或「协作工作流」运行任务后，趋势图与执行日志将自动出现在这里。'
+                : '请尝试切换状态筛选或清空搜索关键词。'}
+            </p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-xs font-medium text-slate-500 dark:text-slate-400">
+                  <th className="text-left px-4 py-3 whitespace-nowrap">时间</th>
+                  <th className="text-left px-4 py-3 whitespace-nowrap">Agent / 工作流</th>
+                  <th className="text-left px-4 py-3">输入摘要</th>
+                  <th className="text-left px-4 py-3 whitespace-nowrap">状态</th>
+                  <th className="text-right px-4 py-3 whitespace-nowrap">工具调用</th>
+                  <th className="text-right px-4 py-3 whitespace-nowrap">引用数</th>
+                  <th className="text-right px-4 py-3 whitespace-nowrap">耗时 (ms)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {filtered.map((run) => (
+                  <tr
+                    key={run.id}
+                    onClick={() => setSelectedRun(run)}
+                    className="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors"
+                  >
+                    <td className="px-4 py-2.5 text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                      {formatDateTime(run)}
+                    </td>
+                    <td className="px-4 py-2.5 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap max-w-[180px] truncate">
+                      {run.agentName}
+                    </td>
+                    <td className="px-4 py-2.5 text-slate-600 dark:text-slate-300 max-w-md truncate">
+                      {run.promptPreview || '—'}
+                    </td>
+                    <td className="px-4 py-2.5 whitespace-nowrap">
+                      {run.status === 'success' ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>成功</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-xs font-medium text-red-700 dark:text-red-400">
+                          <XCircle className="w-3.5 h-3.5" />
+                          <span>失败</span>
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
+                      {run.toolCallCount}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
+                      {run.citationCount}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
+                      {run.latencyMs}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Inspection Drawer */}
+      {selectedRun && (
+        <div className="fixed inset-0 z-50 flex justify-end">
+          <div
+            className="fixed inset-0 bg-slate-900/30 dark:bg-black/60 backdrop-blur-[1px]"
+            onClick={() => setSelectedRun(null)}
+            aria-hidden="true"
+          />
+          <aside className="relative w-full max-w-lg bg-white dark:bg-slate-900 h-full border-l border-slate-200 dark:border-slate-800 flex flex-col z-10 shadow-xl">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  执行记录详情
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
+                  {formatDateTime(selectedRun)} · {selectedRun.model}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedRun(null)}
+                aria-label="关闭详情"
+                className="p-2 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-6 space-y-5 text-sm">
+              <div className="grid grid-cols-2 gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+                <div>
+                  <span className="text-xs text-slate-500 dark:text-slate-400">Agent / 工作流</span>
+                  <p className="mt-0.5 font-medium text-slate-900 dark:text-slate-100">
+                    {selectedRun.agentName}
+                  </p>
+                </div>
+                <div>
+                  <span className="text-xs text-slate-500 dark:text-slate-400">状态与耗时</span>
+                  <p className="mt-0.5 font-medium text-slate-900 dark:text-slate-100 tabular-nums">
+                    {selectedRun.status === 'success' ? '成功' : '失败'} · {selectedRun.latencyMs} ms
+                  </p>
+                </div>
+              </div>
+
+              <div>
+                <h4 className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
+                  输入摘要
+                </h4>
+                <div className="p-3.5 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed">
+                  {selectedRun.promptPreview || '—'}
+                </div>
+              </div>
+
+              {selectedRun.status === 'success' ? (
+                <div>
+                  <h4 className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
+                    输出摘要
+                  </h4>
+                  <div className="p-3.5 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed">
+                    {selectedRun.outputPreview || '—'}
+                  </div>
+                </div>
+              ) : (
+                <div>
+                  <h4 className="text-xs font-medium text-red-700 dark:text-red-400 mb-1.5">
+                    错误信息
+                  </h4>
+                  <div className="p-3.5 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg text-red-800 dark:text-red-200 whitespace-pre-wrap leading-relaxed">
+                    {selectedRun.errorMessage || '未知错误'}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <h4 className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
+                  调用的工具
+                </h4>
+                <p className="text-sm text-slate-700 dark:text-slate-300">
+                  {selectedRun.toolsUsed.length > 0
+                    ? selectedRun.toolsUsed.map((id) => TOOL_NAME_MAP[id] || id).join(' · ')
+                    : '本次未触发任何工具调用'}
+                </p>
+              </div>
+            </div>
+
+            <div className="px-6 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 flex items-center justify-between">
+              <button
+                type="button"
+                onClick={async () => {
+                  const id = selectedRun.id;
+                  setSelectedRun(null);
+                  await onDeleteRun(id);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 rounded-md transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>删除记录</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedRun(null)}
+                className="px-4 py-1.5 text-sm font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700"
+              >
+                关闭
+              </button>
+            </div>
+          </aside>
+        </div>
+      )}
+    </div>
+  );
+}

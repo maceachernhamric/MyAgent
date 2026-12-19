@@ -1,0 +1,6 @@
+{
+  "name": "灵枢 Agent",
+  "description": "面向研发与产品团队的可配置 AI Agent 构建、工具编排、知识库挂载与执行追踪平台。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
