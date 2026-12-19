@@ -4,8 +4,10 @@ import remarkGfm from 'remark-gfm';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   GitBranch,
   LayoutGrid,
+  LayoutTemplate,
   Loader2,
   Maximize2,
   Minus,
@@ -15,6 +17,7 @@ import {
   SkipForward,
   Sparkles,
   Trash2,
+  Undo2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -35,6 +38,12 @@ import {
   validateDag,
   wouldCreateCycle,
 } from '../lib/workflowGraph';
+import {
+  TEMPLATE_CATEGORY_LABELS,
+  WORKFLOW_TOPOLOGY_TEMPLATES,
+  type WorkflowTemplateCategory,
+  type WorkflowTopologyTemplate,
+} from '../lib/workflowTemplates';
 import { AgentAvatar } from './AgentAvatar';
 
 export interface CanvasStepRuntime {
@@ -145,6 +154,13 @@ export function WorkflowCanvas({
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [canvasNotice, setCanvasNotice] = useState<string>('');
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
+  const [templateCategory, setTemplateCategory] = useState<'all' | WorkflowTemplateCategory>('all');
+  const [undoSnapshot, setUndoSnapshot] = useState<{
+    steps: WorkflowStep[];
+    edges: WorkflowEdge[];
+  } | null>(null);
+  const templateMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [dragNode, setDragNode] = useState<DragNodeState | null>(null);
   const [dragWire, setDragWire] = useState<DragWireState | null>(null);
@@ -168,12 +184,37 @@ export function WorkflowCanvas({
     }
   }, [edges, selectedEdgeId]);
 
-  // Auto-dismiss transient canvas error notices
+  // Auto-dismiss transient canvas error notices (keep longer when undo available)
   useEffect(() => {
     if (!canvasNotice) return;
-    const t = window.setTimeout(() => setCanvasNotice(''), 3800);
+    const t = window.setTimeout(
+      () => {
+        setCanvasNotice('');
+        setUndoSnapshot(null);
+      },
+      undoSnapshot ? 9000 : 3800
+    );
     return () => window.clearTimeout(t);
-  }, [canvasNotice]);
+  }, [canvasNotice, undoSnapshot]);
+
+  // Close template popover on outside click or Escape
+  useEffect(() => {
+    if (!templateMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (templateMenuRef.current && !templateMenuRef.current.contains(e.target as Node)) {
+        setTemplateMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTemplateMenuOpen(false);
+    };
+    window.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [templateMenuOpen]);
 
   const agentMap = useMemo(() => {
     const map = new Map<string, AgentConfig>();
@@ -362,174 +403,35 @@ export function WorkflowCanvas({
     setZoom(laidOut.length >= 4 ? 0.85 : 0.95);
   };
 
-  const handleApplyParallelTemplate = () => {
+  const filteredTemplates = useMemo(() => {
+    if (templateCategory === 'all') return WORKFLOW_TOPOLOGY_TEMPLATES;
+    return WORKFLOW_TOPOLOGY_TEMPLATES.filter((t) => t.category === templateCategory);
+  }, [templateCategory]);
+
+  const handleApplyTemplate = (template: WorkflowTopologyTemplate) => {
     if (agents.length === 0) return;
-    const a0 = agents[0]?.id || '';
-    const a1 = agents[1]?.id || a0;
-    const a2 = agents[2]?.id || a1;
-    const a3 = agents[3]?.id || a0;
-
-    const sStart = makeStepId();
-    const sBranchA = makeStepId();
-    const sBranchB = makeStepId();
-    const sMerge = makeStepId();
-
-    const templateSteps: WorkflowStep[] = [
-      {
-        id: sStart,
-        agentId: a0,
-        label: '任务拆解与规划',
-        instructionTemplate:
-          '请围绕以下目标拆解核心维度、关键假设与信息缺口：\n\n{{input}}',
-      },
-      {
-        id: sBranchA,
-        agentId: a1,
-        label: '并行分析 A（机会与方案）',
-        instructionTemplate:
-          '原始任务：\n{{input}}\n\n前置拆解：\n{{prev}}\n\n请聚焦可行方案、核心优势与落地路径，给出结构化建议。',
-      },
-      {
-        id: sBranchB,
-        agentId: a2,
-        label: '并行分析 B（风险与边界）',
-        instructionTemplate:
-          '原始任务：\n{{input}}\n\n前置拆解：\n{{prev}}\n\n请聚焦潜在风险、约束条件、成本与反例，提出缓解措施。',
-      },
-      {
-        id: sMerge,
-        agentId: a3,
-        label: '汇总成稿与决策建议',
-        instructionTemplate:
-          '原始任务：\n{{input}}\n\n以下为两个并行分支的分析结果：\n{{prev}}\n\n请整合优势与风险，输出可执行的最终结论与行动清单。',
-      },
-    ];
-
-    const templateEdges: WorkflowEdge[] = [
-      {
-        id: makeEdgeId(),
-        fromStepId: sStart,
-        toStepId: sBranchA,
-        conditionType: 'always',
-        conditionValue: '',
-      },
-      {
-        id: makeEdgeId(),
-        fromStepId: sStart,
-        toStepId: sBranchB,
-        conditionType: 'always',
-        conditionValue: '',
-      },
-      {
-        id: makeEdgeId(),
-        fromStepId: sBranchA,
-        toStepId: sMerge,
-        conditionType: 'always',
-        conditionValue: '',
-      },
-      {
-        id: makeEdgeId(),
-        fromStepId: sBranchB,
-        toStepId: sMerge,
-        conditionType: 'always',
-        conditionValue: '',
-      },
-    ];
-
-    const laidOut = autoLayoutWorkflow(templateSteps, templateEdges);
-    onChangeGraph(laidOut, templateEdges);
-    setSelectedNodeId(sStart);
-    setSelectedEdgeId(null);
+    setUndoSnapshot({
+      steps: steps.map((s) => ({ ...s })),
+      edges: edges.map((e) => ({ ...e })),
+    });
+    const built = template.build(agents);
+    onChangeGraph(built.steps, built.edges);
+    setSelectedNodeId(built.selectNodeId || null);
+    setSelectedEdgeId(built.selectEdgeId || null);
     setInspectorOpen(true);
     setPan({ x: 16, y: 16 });
-    setZoom(0.84);
-    setCanvasNotice('已生成 4 节点并行菱形模板，点击「保存拓扑」即可生效。');
+    setZoom(built.zoom);
+    setTemplateMenuOpen(false);
+    setCanvasNotice(built.notice);
   };
 
-  const handleApplyAiRoutingTemplate = () => {
-    if (agents.length === 0) return;
-    const a0 = agents[0]?.id || '';
-    const a1 = agents[1]?.id || a0;
-    const a2 = agents[2]?.id || a1;
-    const a3 = agents[3]?.id || a0;
-
-    const sTriage = makeStepId();
-    const sRisk = makeStepId();
-    const sFast = makeStepId();
-    const sFinal = makeStepId();
-
-    const templateSteps: WorkflowStep[] = [
-      {
-        id: sTriage,
-        agentId: a0,
-        label: '需求初审与风险评估',
-        instructionTemplate:
-          '请分析以下任务的需求复杂度、合规/安全风险等级及关键前置条件：\n\n{{input}}\n\n请在结尾明确说明该需求是否属于高风险或需深度审查的事项。',
-      },
-      {
-        id: sRisk,
-        agentId: a1,
-        label: '深度风控与审查方案',
-        instructionTemplate:
-          '原始任务：\n{{input}}\n\n初审结论：\n{{prev}}\n\n该事项被 AI 路由判定为存在风险或高复杂度，请给出详细的风险缓解方案与验收清单。',
-      },
-      {
-        id: sFast,
-        agentId: a2,
-        label: '常规快速执行方案',
-        instructionTemplate:
-          '原始任务：\n{{input}}\n\n初审结论：\n{{prev}}\n\n该事项风险可控，请直接输出精简可落地的执行步骤与排期建议。',
-      },
-      {
-        id: sFinal,
-        agentId: a3,
-        label: '汇总决策结论',
-        instructionTemplate:
-          '原始任务：\n{{input}}\n\n上游处理输出：\n{{prev}}\n\n请整理最终交付摘要与下一步行动项。',
-      },
-    ];
-
-    const templateEdges: WorkflowEdge[] = [
-      {
-        id: makeEdgeId(),
-        fromStepId: sTriage,
-        toStepId: sRisk,
-        conditionType: 'ai_condition',
-        conditionValue: '上游输出认为该任务存在较高风险、安全合规问题或需要深度审查',
-        label: 'AI: 高风险分支',
-      },
-      {
-        id: makeEdgeId(),
-        fromStepId: sTriage,
-        toStepId: sFast,
-        conditionType: 'ai_condition',
-        conditionValue: '上游输出认为该任务风险较低、常规可控且可直接推进',
-        label: 'AI: 快速通道',
-      },
-      {
-        id: makeEdgeId(),
-        fromStepId: sRisk,
-        toStepId: sFinal,
-        conditionType: 'always',
-        conditionValue: '',
-      },
-      {
-        id: makeEdgeId(),
-        fromStepId: sFast,
-        toStepId: sFinal,
-        conditionType: 'always',
-        conditionValue: '',
-      },
-    ];
-
-    const laidOut = autoLayoutWorkflow(templateSteps, templateEdges);
-    onChangeGraph(laidOut, templateEdges);
+  const handleUndoTemplate = () => {
+    if (!undoSnapshot) return;
+    onChangeGraph(undoSnapshot.steps, undoSnapshot.edges);
     setSelectedNodeId(null);
-    setSelectedEdgeId(templateEdges[0].id);
-    setInspectorOpen(true);
-    setPan({ x: 16, y: 16 });
-    setZoom(0.84);
-    setCanvasNotice('已生成 AI 语义路由模板，点击「保存拓扑」即可运行智能分流。');
+    setSelectedEdgeId(null);
+    setUndoSnapshot(null);
+    setCanvasNotice('');
   };
 
   const handleUpdateNode = (stepId: string, patch: Partial<WorkflowStep>) => {
@@ -578,7 +480,7 @@ export function WorkflowCanvas({
   return (
     <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col">
       {/* Toolbar */}
-      <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 flex flex-wrap items-center justify-between gap-2.5">
+      <div className="relative z-30 px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -598,24 +500,154 @@ export function WorkflowCanvas({
             <LayoutGrid className="w-3.5 h-3.5" />
             <span>自动排版</span>
           </button>
-          <button
-            type="button"
-            disabled={running}
-            onClick={handleApplyParallelTemplate}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-900 rounded-md hover:bg-blue-100 dark:hover:bg-blue-900/60 disabled:opacity-45 whitespace-nowrap"
-          >
-            <GitBranch className="w-3.5 h-3.5" />
-            <span>并行模板</span>
-          </button>
-          <button
-            type="button"
-            disabled={running}
-            onClick={handleApplyAiRoutingTemplate}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/60 border border-violet-200 dark:border-violet-900 rounded-md hover:bg-violet-100 dark:hover:bg-violet-900/60 disabled:opacity-45 whitespace-nowrap"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>AI 路由模板</span>
-          </button>
+          <div ref={templateMenuRef} className="relative">
+            <button
+              type="button"
+              disabled={running || agents.length === 0}
+              onClick={() => setTemplateMenuOpen((open) => !open)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap disabled:opacity-45 ${
+                templateMenuOpen
+                  ? 'text-blue-800 dark:text-blue-300 bg-blue-100/80 dark:bg-blue-950/80 border-blue-300 dark:border-blue-700'
+                  : 'text-blue-700 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60 border-blue-200 dark:border-blue-900 hover:bg-blue-100 dark:hover:bg-blue-900/60'
+              }`}
+            >
+              <LayoutTemplate className="w-3.5 h-3.5" />
+              <span>拓扑模板</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 transition-transform ${templateMenuOpen ? 'rotate-180' : ''}`}
+              />
+            </button>
+
+            {templateMenuOpen && (
+              <div className="absolute left-0 top-full mt-2 z-40 w-[340px] sm:w-[540px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      常用多 Agent 拓扑模板
+                    </h4>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      点击即可加载到画布草稿，支持随时撤销
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {(['all', 'serial', 'parallel', 'ai_routing', 'conditional'] as const).map(
+                      (cat) => (
+                        <button
+                          key={cat}
+                          type="button"
+                          onClick={() => setTemplateCategory(cat)}
+                          className={`px-2 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
+                            templateCategory === cat
+                              ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                              : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {TEMPLATE_CATEGORY_LABELS[cat]}
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+
+                <div className="p-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[380px] overflow-y-auto">
+                  {filteredTemplates.map((tpl) => {
+                    const badgeClass =
+                      tpl.category === 'ai_routing'
+                        ? 'text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/60 border-violet-200 dark:border-violet-800'
+                        : tpl.category === 'parallel'
+                          ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800'
+                          : tpl.category === 'conditional'
+                            ? 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800'
+                            : 'text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700';
+
+                    return (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => handleApplyTemplate(tpl)}
+                        className="text-left p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 hover:border-blue-400 dark:hover:border-blue-600 hover:bg-blue-50/30 dark:hover:bg-blue-950/30 transition-colors flex flex-col gap-2"
+                      >
+                        {/* Mini SVG Topology Preview */}
+                        <div className="w-full h-16 rounded-md bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-700/80 flex items-center justify-center overflow-hidden">
+                          <svg
+                            viewBox="0 0 140 60"
+                            className="w-full h-full max-w-[160px]"
+                            aria-hidden="true"
+                          >
+                            {tpl.preview.edges.map((ed, idx) => {
+                              const from = tpl.preview.nodes[ed.from];
+                              const to = tpl.preview.nodes[ed.to];
+                              if (!from || !to) return null;
+                              const stroke =
+                                ed.style === 'ai'
+                                  ? 'stroke-violet-500 dark:stroke-violet-400'
+                                  : ed.style === 'cond'
+                                    ? 'stroke-amber-500 dark:stroke-amber-400'
+                                    : 'stroke-slate-400 dark:stroke-slate-500';
+                              return (
+                                <line
+                                  key={idx}
+                                  x1={from.x}
+                                  y1={from.y}
+                                  x2={to.x}
+                                  y2={to.y}
+                                  strokeWidth={1.6}
+                                  strokeDasharray={ed.style ? '3 2' : undefined}
+                                  className={stroke}
+                                />
+                              );
+                            })}
+                            {tpl.preview.nodes.map((nd, idx) => {
+                              const fill =
+                                nd.tone === 'ai'
+                                  ? 'fill-violet-500 dark:fill-violet-400'
+                                  : nd.tone === 'parallel'
+                                    ? 'fill-emerald-500 dark:fill-emerald-400'
+                                    : nd.tone === 'cond'
+                                      ? 'fill-amber-500 dark:fill-amber-400'
+                                      : 'fill-blue-600 dark:fill-blue-400';
+                              return (
+                                <rect
+                                  key={idx}
+                                  x={nd.x - 9}
+                                  y={nd.y - 5.5}
+                                  width={18}
+                                  height={11}
+                                  rx={3}
+                                  className={fill}
+                                />
+                              );
+                            })}
+                          </svg>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            {tpl.name}
+                          </span>
+                          <span
+                            className={`text-[10px] font-medium px-1.5 py-0.5 rounded border whitespace-nowrap shrink-0 ${badgeClass}`}
+                          >
+                            {tpl.badge}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed line-clamp-2">
+                          {tpl.description}
+                        </p>
+                        <div className="text-[10px] font-mono text-slate-400 dark:text-slate-500 tabular-nums">
+                          {tpl.nodeCount} 节点 · {tpl.edgeCount} 连线
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="px-4 py-2 border-t border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-[11px] text-slate-500 dark:text-slate-400">
+                  模板会自动按序绑定当前账号下的 Agent，需点击右上角「保存拓扑」才会写入云端。
+                </div>
+              </div>
+            )}
+          </div>
 
           <span
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded-md whitespace-nowrap ${
@@ -721,16 +753,31 @@ export function WorkflowCanvas({
                   {topology.hasCycle ? dagInfo.cycleError : canvasNotice}
                 </span>
               </div>
-              {canvasNotice && (
-                <button
-                  type="button"
-                  onClick={() => setCanvasNotice('')}
-                  className="p-0.5 text-amber-700/70 hover:text-amber-900 dark:hover:text-amber-100"
-                  aria-label="关闭提示"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
+              <div className="flex items-center gap-2 shrink-0">
+                {undoSnapshot && !topology.hasCycle && (
+                  <button
+                    type="button"
+                    onClick={handleUndoTemplate}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/70 border border-blue-200 dark:border-blue-800 rounded hover:bg-blue-100 dark:hover:bg-blue-900/60 whitespace-nowrap"
+                  >
+                    <Undo2 className="w-3 h-3" />
+                    <span>撤销加载</span>
+                  </button>
+                )}
+                {canvasNotice && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCanvasNotice('');
+                      setUndoSnapshot(null);
+                    }}
+                    className="p-0.5 text-amber-700/70 hover:text-amber-900 dark:hover:text-amber-100"
+                    aria-label="关闭提示"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
