@@ -1,8 +1,13 @@
-import { useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Globe, Plus, Search, Trash2, Upload } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronUp, Globe, Layers, Plus, Search, Trash2, Upload } from 'lucide-react';
 import { AgentConfig, KnowledgeDoc } from '../types/agent';
 import { KNOWLEDGE_PRESET_CATEGORIES, LIMITS } from '../lib/toolsCatalog';
-import { highlightSegments, retrieveRelevantChunks } from '../lib/kbRetrieval';
+import { chunkKnowledgeDocs, highlightSegments, retrieveRelevantChunks } from '../lib/kbRetrieval';
+import {
+  loadWorkspaceSettings,
+  saveWorkspaceSettings,
+  subscribeWorkspaceSettings,
+} from '../lib/workspaceSettings';
 
 interface KnowledgeViewProps {
   docs: KnowledgeDoc[];
@@ -41,8 +46,38 @@ export function KnowledgeView({
   const [retrievalOpen, setRetrievalOpen] = useState(false);
   const [retrievalQuery, setRetrievalQuery] = useState('');
   const [retrievalAgentId, setRetrievalAgentId] = useState<string>('all');
-  const [retrievalTopK, setRetrievalTopK] = useState<number>(6);
+  const [wsDefaults, setWsDefaults] = useState(() => loadWorkspaceSettings());
+  const [retrievalTopK, setRetrievalTopK] = useState<number>(() => loadWorkspaceSettings().kbTopK);
+  const [chunkSize, setChunkSize] = useState<number>(() => loadWorkspaceSettings().kbChunkSize);
+  const [chunkOverlap, setChunkOverlap] = useState<number>(() => loadWorkspaceSettings().kbChunkOverlap);
+  const [editorMode, setEditorMode] = useState<'edit' | 'chunks'>('edit');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    return subscribeWorkspaceSettings((next) => {
+      setWsDefaults(next);
+      setRetrievalTopK(next.kbTopK);
+      setChunkSize(next.kbChunkSize);
+      setChunkOverlap(next.kbChunkOverlap);
+    });
+  }, []);
+
+  const persistChunkDefaults = (nextSize: number, nextOverlap: number, nextTopK: number) => {
+    saveWorkspaceSettings({
+      ...wsDefaults,
+      kbChunkSize: nextSize,
+      kbChunkOverlap: nextOverlap,
+      kbTopK: nextTopK,
+    });
+  };
+
+  const docChunksPreview = useMemo(() => {
+    if (!content.trim()) return [];
+    return chunkKnowledgeDocs(
+      [{ id: selectedId || 'draft', title: title || '当前文档', content }],
+      { maxChunkChars: chunkSize, overlapChars: chunkOverlap }
+    );
+  }, [selectedId, title, content, chunkSize, chunkOverlap]);
 
   const retrievalScopeDocs = useMemo(() => {
     if (retrievalAgentId === 'all') return docs;
@@ -57,9 +92,14 @@ export function KnowledgeView({
     return retrieveRelevantChunks(
       retrievalScopeDocs.map((d) => ({ id: d.id, title: d.title, content: d.content })),
       q,
-      { topK: retrievalTopK, maxTotalChars: 6400, maxChunkChars: 520 }
+      {
+        topK: retrievalTopK,
+        maxTotalChars: 6400,
+        maxChunkChars: chunkSize,
+        overlapChars: chunkOverlap,
+      }
     );
-  }, [retrievalScopeDocs, retrievalQuery, retrievalTopK]);
+  }, [retrievalScopeDocs, retrievalQuery, retrievalTopK, chunkSize, chunkOverlap]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -724,22 +764,182 @@ export function KnowledgeView({
             </div>
 
             <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  正文内容（支持 Markdown）
-                </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setEditorMode('edit')}
+                    className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
+                      editorMode === 'edit'
+                        ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    编辑正文
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditorMode('chunks')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-md transition-colors ${
+                      editorMode === 'chunks'
+                        ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>切片预览（{docChunksPreview.length}）</span>
+                  </button>
+                </div>
                 <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
                   {content.length} / {LIMITS.KB_CONTENT}
                 </span>
               </div>
-              <textarea
-                rows={13}
-                maxLength={LIMITS.KB_CONTENT}
-                value={content}
-                onChange={(e) => setContent(e.target.value)}
-                placeholder="输入可被 Agent 检索参考的背景信息，或上传文件 / 抓取网页..."
-                className="w-full px-3.5 py-3 text-sm leading-relaxed border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 font-sans focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-y"
-              />
+
+              {editorMode === 'edit' ? (
+                <textarea
+                  rows={13}
+                  maxLength={LIMITS.KB_CONTENT}
+                  value={content}
+                  onChange={(e) => setContent(e.target.value)}
+                  placeholder="输入可被 Agent 检索参考的背景信息，或上传文件 / 抓取网页..."
+                  className="w-full px-3.5 py-3 text-sm leading-relaxed border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 font-sans focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-y"
+                />
+              ) : (
+                <div className="space-y-4">
+                  {/* Chunking tuning bar */}
+                  <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-slate-600 dark:text-slate-300">切片长度</span>
+                        <span className="font-mono text-slate-800 dark:text-slate-100 tabular-nums">
+                          {chunkSize} 字
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={240}
+                        max={1200}
+                        step={40}
+                        value={chunkSize}
+                        onChange={(e) => {
+                          const nextSize = Number(e.target.value);
+                          const nextOverlap = Math.min(chunkOverlap, Math.max(0, nextSize - 80));
+                          setChunkSize(nextSize);
+                          setChunkOverlap(nextOverlap);
+                          persistChunkDefaults(nextSize, nextOverlap, retrievalTopK);
+                        }}
+                        className="w-full accent-blue-600"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-slate-600 dark:text-slate-300">重叠窗口</span>
+                        <span className="font-mono text-slate-800 dark:text-slate-100 tabular-nums">
+                          {chunkOverlap} 字
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={240}
+                        step={20}
+                        value={chunkOverlap}
+                        onChange={(e) => {
+                          const nextOverlap = Number(e.target.value);
+                          setChunkOverlap(nextOverlap);
+                          persistChunkDefaults(chunkSize, nextOverlap, retrievalTopK);
+                        }}
+                        className="w-full accent-blue-600"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-slate-600 dark:text-slate-300">检索 Top-K</span>
+                        <span className="font-mono text-slate-800 dark:text-slate-100 tabular-nums">
+                          Top {retrievalTopK}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={2}
+                        max={12}
+                        step={1}
+                        value={retrievalTopK}
+                        onChange={(e) => {
+                          const nextK = Number(e.target.value);
+                          setRetrievalTopK(nextK);
+                          persistChunkDefaults(chunkSize, chunkOverlap, nextK);
+                        }}
+                        className="w-full accent-blue-600"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Summary bar */}
+                  {docChunksPreview.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400 border border-dashed border-slate-200 dark:border-slate-700 rounded-xl">
+                      当前文档正文为空，切换到「编辑正文」录入内容后即可实时预览切片效果。
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                        <span>共切分为 {docChunksPreview.length} 个片段</span>
+                        <span>
+                          平均长度{' '}
+                          {Math.round(
+                            docChunksPreview.reduce((sum, c) => sum + c.content.length, 0) /
+                              docChunksPreview.length
+                          )}{' '}
+                          字
+                        </span>
+                        <span>
+                          最大 {Math.max(...docChunksPreview.map((c) => c.content.length))} 字
+                        </span>
+                        <span className="text-emerald-700 dark:text-emerald-400 font-sans">
+                          参数已同步至检索沙盒与全局设置
+                        </span>
+                      </div>
+                      <div className="space-y-2.5 max-h-[26rem] overflow-y-auto pr-1">
+                        {docChunksPreview.map((chunk) => {
+                          const ratio = Math.min(
+                            100,
+                            Math.round((chunk.content.length / Math.max(1, chunkSize)) * 100)
+                          );
+                          return (
+                            <div
+                              key={chunk.id}
+                              className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-xs">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="font-mono font-semibold text-blue-700 dark:text-blue-400 shrink-0 tabular-nums">
+                                    #{String(chunk.sectionIndex).padStart(2, '0')}
+                                  </span>
+                                  <span className="text-slate-600 dark:text-slate-300 truncate">
+                                    § {chunk.heading}
+                                  </span>
+                                </div>
+                                <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 shrink-0 tabular-nums">
+                                  {chunk.content.length} / {chunkSize} 字
+                                </span>
+                              </div>
+                              <div className="h-1 w-full bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                                <div
+                                  className="h-full bg-blue-600 dark:bg-blue-400 rounded-full"
+                                  style={{ width: `${Math.max(4, ratio)}%` }}
+                                />
+                              </div>
+                              <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-200 whitespace-pre-wrap break-words">
+                                {chunk.content}
+                              </p>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
 
             {error && (

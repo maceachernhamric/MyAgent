@@ -12,6 +12,7 @@ import {
   Moon,
   Plus,
   Search,
+  Settings,
   Sun,
   Wrench,
   X,
@@ -109,6 +110,13 @@ import { ToolsView } from './components/ToolsView';
 import { RunsView } from './components/RunsView';
 import { PlaygroundView, type StreamingDraft } from './components/PlaygroundView';
 import { CommandPalette } from './components/CommandPalette';
+import { SettingsDrawer } from './components/SettingsDrawer';
+import {
+  WorkspaceSettings,
+  loadWorkspaceSettings,
+  subscribeWorkspaceSettings,
+} from './lib/workspaceSettings';
+import { ParsedWorkspaceBackup, resolveBackupWorkflows } from './lib/workspaceBackup';
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof Bot }> = [
   { id: 'agents', label: '我的 Agent', icon: Bot },
@@ -176,6 +184,14 @@ function WorkspaceApp() {
   const [section, setSection] = useState<NavSection>('agents');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [workspaceSettings, setWorkspaceSettings] = useState<WorkspaceSettings>(() =>
+    loadWorkspaceSettings()
+  );
+
+  useEffect(() => {
+    return subscribeWorkspaceSettings((next) => setWorkspaceSettings(next));
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1290,6 +1306,68 @@ function WorkspaceApp() {
     showToast('已删除执行记录');
   };
 
+  const handleRestoreBackup = async (parsed: ParsedWorkspaceBackup) => {
+    if (!user) throw new Error('请先登录后再恢复备份');
+    const createdAgents: AgentConfig[] = [];
+    for (const draft of parsed.agents) {
+      const created = await createAgent(user.uid, draft);
+      createdAgents.push(created);
+    }
+    const allAgentsForResolve = [...agents, ...createdAgents];
+
+    const createdDocs: KnowledgeDoc[] = [];
+    for (const doc of parsed.knowledgeDocs) {
+      const created = await createKnowledge(user.uid, doc);
+      createdDocs.push(created);
+    }
+
+    const createdTools: CustomTool[] = [];
+    for (const tool of parsed.customTools) {
+      const created = await createCustomTool(user.uid, tool);
+      createdTools.push(created);
+    }
+
+    const createdSuites: EvalSuite[] = [];
+    for (const suite of parsed.evalSuites) {
+      const created = await createEvalSuite(user.uid, suite);
+      createdSuites.push(created);
+    }
+
+    const createdWorkflows: WorkflowConfig[] = [];
+    if (parsed.workflowsRaw.length > 0 && allAgentsForResolve.length > 0) {
+      const wfRes = resolveBackupWorkflows(parsed.workflowsRaw, allAgentsForResolve);
+      for (const wf of wfRes.items) {
+        const created = await createWorkflow(user.uid, wf);
+        createdWorkflows.push(created);
+      }
+    }
+
+    if (createdAgents.length > 0) {
+      setAgents((prev) => sortPinnedFirst([...createdAgents, ...prev]));
+    }
+    if (createdDocs.length > 0) {
+      setKnowledgeDocs((prev) => [...createdDocs, ...prev]);
+    }
+    if (createdTools.length > 0) {
+      setCustomTools((prev) => [...createdTools, ...prev]);
+    }
+    if (createdSuites.length > 0) {
+      setEvalSuites((prev) => [...createdSuites, ...prev]);
+    }
+    if (createdWorkflows.length > 0) {
+      setWorkflows((prev) => sortPinnedFirst([...createdWorkflows, ...prev]));
+    }
+
+    showToast('工作区备份已追加恢复');
+    return {
+      agentsAdded: createdAgents.length,
+      workflowsAdded: createdWorkflows.length,
+      docsAdded: createdDocs.length,
+      suitesAdded: createdSuites.length,
+      toolsAdded: createdTools.length,
+    };
+  };
+
   if (!authReady) {
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center">
@@ -1447,6 +1525,15 @@ function WorkspaceApp() {
               <kbd className="hidden md:inline-block px-1.5 py-0.5 text-[10px] font-mono leading-none text-slate-500 dark:text-slate-400 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded">
                 ⌘K
               </kbd>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              aria-label="打开工作区设置与备份"
+              title="工作区设置、预算告警与全量备份"
+              className="inline-flex items-center justify-center p-2 text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-lg hover:text-slate-900 dark:hover:text-slate-100 hover:border-slate-300 dark:hover:border-slate-600 transition-colors shrink-0"
+            >
+              <Settings className="w-3.5 h-3.5" />
             </button>
             {section !== 'playground' && section !== 'workflows' && section !== 'evals' && (
               <button
@@ -1646,6 +1733,23 @@ function WorkspaceApp() {
         onToggleTheme={toggleTheme}
         onChatWithAgent={handleOpenChatWithAgent}
         onEditAgent={(agent) => void openEditorForAgent(agent)}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      <SettingsDrawer
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        isDark={isDark}
+        onToggleTheme={toggleTheme}
+        settings={workspaceSettings}
+        onSettingsChange={setWorkspaceSettings}
+        agents={agents}
+        workflows={workflows}
+        knowledgeDocs={knowledgeDocs}
+        evalSuites={evalSuites}
+        customTools={customTools}
+        runs={runs}
+        onRestoreBackup={handleRestoreBackup}
       />
 
       {toast && (

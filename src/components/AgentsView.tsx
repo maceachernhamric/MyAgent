@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Copy,
   Download,
@@ -15,12 +15,11 @@ import {
 import { AgentCategory, AgentConfig, RunLog } from '../types/agent';
 import { CATEGORY_LABELS, TOOL_NAME_MAP } from '../lib/toolsCatalog';
 import {
-  CostCurrency,
   estimateRunTokens,
   formatCost,
   formatTokenCount,
-  loadPricingConfig,
 } from '../lib/tokenCost';
+import { loadWorkspaceSettings, subscribeWorkspaceSettings } from '../lib/workspaceSettings';
 import { AgentAvatar } from './AgentAvatar';
 
 interface AgentsViewProps {
@@ -69,16 +68,12 @@ export function AgentsView({
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const pricing = useMemo(() => loadPricingConfig(), []);
-  const costCurrency = useMemo<CostCurrency>(() => {
-    try {
-      const saved = window.localStorage.getItem('lingshu-cost-currency');
-      if (saved === 'CNY' || saved === 'USD') return saved;
-    } catch {
-      // ignore storage issues
-    }
-    return 'USD';
+  const [wsSettings, setWsSettings] = useState(() => loadWorkspaceSettings());
+  useEffect(() => {
+    return subscribeWorkspaceSettings((next) => setWsSettings(next));
   }, []);
+  const pricing = wsSettings.pricing;
+  const costCurrency = wsSettings.currency;
 
   const agentUsageMap = useMemo(() => {
     const map = new Map<string, { count: number; tokens: number; costUsd: number }>();

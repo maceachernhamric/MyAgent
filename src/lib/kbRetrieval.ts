@@ -212,12 +212,15 @@ export function extractSearchTerms(query: string): string[] {
 export function retrieveRelevantChunks(
   docs: KnowledgeChunkInput[],
   query: string,
-  options?: { topK?: number; maxTotalChars?: number; maxChunkChars?: number }
+  options?: { topK?: number; maxTotalChars?: number; maxChunkChars?: number; overlapChars?: number }
 ): RetrievedChunk[] {
   if (!docs || docs.length === 0) return [];
   const topK = options?.topK ?? 6;
   const maxTotalChars = options?.maxTotalChars ?? 5400;
-  const chunks = chunkKnowledgeDocs(docs, { maxChunkChars: options?.maxChunkChars ?? 520 });
+  const chunks = chunkKnowledgeDocs(docs, {
+    maxChunkChars: options?.maxChunkChars ?? 520,
+    overlapChars: options?.overlapChars ?? 60,
+  });
   if (chunks.length === 0) return [];
 
   const terms = extractSearchTerms(query);

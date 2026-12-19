@@ -3,6 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
   BookOpen,
+  Braces,
   Check,
   Columns2,
   Copy,
@@ -45,6 +46,7 @@ import { CATEGORY_LABELS, TOOL_NAME_MAP } from '../lib/toolsCatalog';
 import { highlightSegments } from '../lib/kbRetrieval';
 import { AgentAvatar } from './AgentAvatar';
 import { ArenaComparePanel } from './ArenaComparePanel';
+import { PromptTemplateDrawer } from './PromptTemplateDrawer';
 
 export interface StreamingDraft {
   content: string;
@@ -142,6 +144,7 @@ export function PlaygroundView({
   const [input, setInput] = useState('');
   const [traceOpen, setTraceOpen] = useState(true);
   const [arenaMode, setArenaMode] = useState(false);
+  const [templateOpen, setTemplateOpen] = useState(false);
   const [selectedMsgId, setSelectedMsgId] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
@@ -1616,6 +1619,16 @@ export function PlaygroundView({
                   <Mic className="w-4 h-4" />
                 )}
               </button>
+              <button
+                type="button"
+                disabled={sending}
+                onClick={() => setTemplateOpen(true)}
+                title="打开变量模板库（表单化填充再发送）"
+                aria-label="变量模板库"
+                className="inline-flex items-center justify-center w-11 h-11 text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 transition-colors shrink-0"
+              >
+                <Braces className="w-4 h-4" />
+              </button>
               <textarea
                 rows={2}
                 value={input}
@@ -1843,6 +1856,17 @@ export function PlaygroundView({
           </div>
         </div>
       )}
+
+      <PromptTemplateDrawer
+        open={templateOpen}
+        onClose={() => setTemplateOpen(false)}
+        disabled={sending}
+        onInsert={(rendered) => setInput(rendered)}
+        onSendNow={(rendered) => {
+          void onSendMessage(rendered);
+          setInput('');
+        }}
+      />
     </div>
   );
 }

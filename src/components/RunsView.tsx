@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -10,7 +10,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { CheckCircle2, Coins, Download, RotateCcw, Search, Settings2, Trash2, X, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Coins, Download, RotateCcw, Search, Settings2, Trash2, X, XCircle } from 'lucide-react';
 import { RunLog } from '../types/agent';
 import { TOOL_NAME_MAP } from '../lib/toolsCatalog';
 import { getMillis } from '../lib/firestoreService';
@@ -24,6 +24,11 @@ import {
   loadPricingConfig,
   savePricingConfig,
 } from '../lib/tokenCost';
+import {
+  loadWorkspaceSettings,
+  saveWorkspaceSettings,
+  subscribeWorkspaceSettings,
+} from '../lib/workspaceSettings';
 
 interface RunsViewProps {
   runs: RunLog[];
@@ -76,15 +81,53 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
     return 'USD';
   });
   const [pricing, setPricing] = useState<TokenPricingConfig>(() => loadPricingConfig());
+  const [wsSettings, setWsSettings] = useState(() => loadWorkspaceSettings());
   const [pricingOpen, setPricingOpen] = useState(false);
+
+  useEffect(() => {
+    return subscribeWorkspaceSettings((next) => {
+      setWsSettings(next);
+      setCurrency(next.currency);
+      setPricing(next.pricing);
+    });
+  }, []);
+
+  const budgetAlerts = useMemo(() => {
+    const now = new Date();
+    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+    let dayCost = 0;
+    let monthCost = 0;
+    for (const run of runs) {
+      const ms = getMillis(run.createdAt);
+      if (!ms) continue;
+      const est = estimateRunTokens(run, pricing);
+      if (ms >= startOfMonth) monthCost += est.costUsd;
+      if (ms >= startOfDay) dayCost += est.costUsd;
+    }
+    const items: Array<{ label: string; spent: number; cap: number; exceeded: boolean }> = [];
+    if (wsSettings.dailyBudgetUsd > 0 && dayCost >= wsSettings.dailyBudgetUsd * 0.8) {
+      items.push({
+        label: '今日预算',
+        spent: dayCost,
+        cap: wsSettings.dailyBudgetUsd,
+        exceeded: dayCost >= wsSettings.dailyBudgetUsd,
+      });
+    }
+    if (wsSettings.monthlyBudgetUsd > 0 && monthCost >= wsSettings.monthlyBudgetUsd * 0.8) {
+      items.push({
+        label: '本月预算',
+        spent: monthCost,
+        cap: wsSettings.monthlyBudgetUsd,
+        exceeded: monthCost >= wsSettings.monthlyBudgetUsd,
+      });
+    }
+    return items;
+  }, [runs, pricing, wsSettings.dailyBudgetUsd, wsSettings.monthlyBudgetUsd]);
 
   const handleCurrencyChange = (next: CostCurrency) => {
     setCurrency(next);
-    try {
-      window.localStorage.setItem('lingshu-cost-currency', next);
-    } catch {
-      // ignore storage issues
-    }
+    saveWorkspaceSettings({ ...wsSettings, currency: next, pricing });
   };
 
   const updateModelRate = (modelKey: string, field: 'inputPer1M' | 'outputPer1M', raw: string) => {
@@ -453,6 +496,37 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
             </button>
           </div>
         </div>
+
+        {budgetAlerts.length > 0 && (
+          <div className="space-y-2">
+            {budgetAlerts.map((alert) => (
+              <div
+                key={alert.label}
+                className={`flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs rounded-lg border ${
+                  alert.exceeded
+                    ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-800/70 text-red-800 dark:text-red-300'
+                    : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800/70 text-amber-800 dark:text-amber-300'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {alert.label}
+                    {alert.exceeded ? '已超出上限' : '已使用超过 80%'}：预估已花费{' '}
+                    <span className="font-mono tabular-nums">
+                      {formatCost(alert.spent, currency, pricing.usdToCny)}
+                    </span>{' '}
+                    / 上限{' '}
+                    <span className="font-mono tabular-nums">
+                      {formatCost(alert.cap, currency, pricing.usdToCny)}
+                    </span>
+                  </span>
+                </span>
+                <span className="text-[11px] opacity-80">可在右上角「设置 → 计费与预算」调整阈值</span>
+              </div>
+            ))}
+          </div>
+        )}
 
         {pricingOpen && (
           <div className="p-4 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-3 text-xs">

@@ -11,6 +11,7 @@ import {
   ExternalLink,
   FileJson,
   GitBranch,
+  GitCompare,
   History,
   Pause,
   Pencil,
@@ -53,6 +54,7 @@ import {
   validateDag,
 } from '../lib/workflowGraph';
 import { WorkflowCanvas, type CanvasEdgeRuntime } from './WorkflowCanvas';
+import { WorkflowRunDiffModal } from './WorkflowRunDiffModal';
 
 interface WorkflowsViewProps {
   workflows: WorkflowConfig[];
@@ -168,6 +170,9 @@ export function WorkflowsView({
   const [replayIndex, setReplayIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [showAllWorkflowRuns, setShowAllWorkflowRuns] = useState(false);
+  const [diffRunAId, setDiffRunAId] = useState<string | null>(null);
+  const [diffRunBId, setDiffRunBId] = useState<string | null>(null);
+  const [diffModalOpen, setDiffModalOpen] = useState(false);
 
   const handleJsonFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1120,10 +1125,32 @@ export function WorkflowsView({
               <div className="space-y-5">
                 {/* Filter + History List */}
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-                  <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
-                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      执行历史记录
-                    </h3>
+                  <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        执行历史记录
+                      </h3>
+                      {filteredRuns.length >= 2 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const runA =
+                              filteredRuns.find((r) => r.id === diffRunAId) || filteredRuns[1];
+                            const runB =
+                              filteredRuns.find((r) => r.id === diffRunBId) || filteredRuns[0];
+                            setDiffRunAId(runA.id);
+                            setDiffRunBId(runB.id);
+                            setDiffModalOpen(true);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800/70 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-900/60 transition-colors"
+                        >
+                          <GitCompare className="w-3.5 h-3.5" />
+                          <span>
+                            {diffRunAId && diffRunBId ? '对比已选 A/B' : '对比最近两次'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
                     <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer">
                       <input
                         type="checkbox"
@@ -1194,18 +1221,50 @@ export function WorkflowsView({
                                 <td className="px-4 py-2.5 text-right text-xs font-mono text-slate-700 dark:text-slate-200 tabular-nums whitespace-nowrap">
                                   {run.totalLatencyMs} ms
                                 </td>
-                                <td className="px-4 py-2.5 text-right">
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void onDeleteWorkflowRun(run.id);
-                                    }}
-                                    aria-label="删除历史记录"
-                                    className="p-1 text-slate-400 hover:text-red-700 dark:hover:text-red-400"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
+                                <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setDiffRunAId((prev) => (prev === run.id ? null : run.id));
+                                      }}
+                                      title="设为 Diff 基准 A"
+                                      className={`px-1.5 py-0.5 text-[10px] font-mono rounded border transition-colors ${
+                                        diffRunAId === run.id
+                                          ? 'bg-amber-100 dark:bg-amber-900/50 border-amber-400 text-amber-800 dark:text-amber-300 font-semibold'
+                                          : 'border-slate-200 dark:border-slate-700 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                                      }`}
+                                    >
+                                      A
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setDiffRunBId((prev) => (prev === run.id ? null : run.id));
+                                      }}
+                                      title="设为 Diff 对比 B"
+                                      className={`px-1.5 py-0.5 text-[10px] font-mono rounded border transition-colors ${
+                                        diffRunBId === run.id
+                                          ? 'bg-blue-100 dark:bg-blue-900/50 border-blue-400 text-blue-800 dark:text-blue-300 font-semibold'
+                                          : 'border-slate-200 dark:border-slate-700 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                                      }`}
+                                    >
+                                      B
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void onDeleteWorkflowRun(run.id);
+                                      }}
+                                      aria-label="删除历史记录"
+                                      className="p-1 text-slate-400 hover:text-red-700 dark:hover:text-red-400"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
                                 </td>
                               </tr>
                             );
@@ -1900,6 +1959,17 @@ export function WorkflowsView({
           </aside>
         </div>
       )}
+
+      <WorkflowRunDiffModal
+        open={diffModalOpen}
+        onClose={() => setDiffModalOpen(false)}
+        runA={workflowRuns.find((r) => r.id === diffRunAId) || null}
+        runB={workflowRuns.find((r) => r.id === diffRunBId) || null}
+        onSwap={() => {
+          setDiffRunAId(diffRunBId);
+          setDiffRunBId(diffRunAId);
+        }}
+      />
     </div>
   );
 }

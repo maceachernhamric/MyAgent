@@ -38,6 +38,7 @@ interface CommandPaletteProps {
   onToggleTheme: () => void;
   onChatWithAgent: (agent: AgentConfig) => void;
   onEditAgent: (agent: AgentConfig) => void;
+  onOpenSettings?: () => void;
 }
 
 type CommandGroup = '快捷操作' | '页面导航' | 'Agent' | '协作工作流' | '评测集' | '知识库' | '自定义工具';
@@ -76,6 +77,7 @@ export function CommandPalette({
   onToggleTheme,
   onChatWithAgent,
   onEditAgent,
+  onOpenSettings,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -116,6 +118,22 @@ export function CommandPalette({
           onClose();
         },
       },
+      ...(onOpenSettings
+        ? [
+            {
+              id: 'action-open-settings',
+              group: '快捷操作' as const,
+              title: '打开工作区设置与备份',
+              subtitle: '默认参数、计费预算告警与全量 JSON 备份恢复',
+              keywords: 'settings backup restore budget 设置 备份 恢复 预算 汇率 单价',
+              icon: Settings2,
+              action: () => {
+                onClose();
+                onOpenSettings();
+              },
+            },
+          ]
+        : []),
     ];
 
     for (const nav of NAV_ENTRIES) {

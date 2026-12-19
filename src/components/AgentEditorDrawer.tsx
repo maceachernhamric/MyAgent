@@ -22,6 +22,7 @@ import {
 } from '../lib/toolsCatalog';
 import { getMillis } from '../lib/firestoreService';
 import { computeLineDiff } from '../lib/textDiff';
+import { loadWorkspaceSettings } from '../lib/workspaceSettings';
 
 interface AgentEditorDrawerProps {
   open: boolean;
@@ -113,7 +114,13 @@ export function AgentEditorDrawer({
         starterPrompts: [...editingAgent.starterPrompts],
       });
     } else {
-      setDraft(DEFAULT_DRAFT);
+      const ws = loadWorkspaceSettings();
+      setDraft({
+        ...DEFAULT_DRAFT,
+        model: ws.defaultModel,
+        thinkingLevel:
+          ws.defaultModel === 'gemini-3.5-flash-lite' ? 'minimal' : ws.defaultThinkingLevel,
+      });
     }
   }, [open, editingAgent]);
 
