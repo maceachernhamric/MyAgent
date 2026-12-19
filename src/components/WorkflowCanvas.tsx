@@ -9,6 +9,7 @@ import {
   Download,
   FileCode2,
   FileImage,
+  FoldVertical,
   GitBranch,
   Grid3x3,
   LayoutGrid,
@@ -27,6 +28,7 @@ import {
   Square,
   Trash2,
   Undo2,
+  UnfoldVertical,
   X,
   XCircle,
 } from 'lucide-react';
@@ -216,6 +218,21 @@ export function WorkflowCanvas({
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [alignGuides, setAlignGuides] = useState<{ x: number[]; y: number[] }>({ x: [], y: [] });
   const [fullscreen, setFullscreen] = useState(false);
+  const [compactNodes, setCompactNodes] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('lingshu-canvas-compact') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('lingshu-canvas-compact', compactNodes ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [compactNodes]);
 
   useEffect(() => {
     if (!fullscreen) return;
@@ -1027,6 +1044,25 @@ export function WorkflowCanvas({
 
           <button
             type="button"
+            onClick={() => setCompactNodes((v) => !v)}
+            title={compactNodes ? '展开节点详细简介与运行信息' : '折叠节点简介切换为精简卡片'}
+            aria-label={compactNodes ? '切换为详细节点卡片' : '切换为精简节点卡片'}
+            className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap ${
+              compactNodes
+                ? 'text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 border-blue-300 dark:border-blue-800'
+                : 'text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700'
+            }`}
+          >
+            {compactNodes ? (
+              <UnfoldVertical className="w-3.5 h-3.5" />
+            ) : (
+              <FoldVertical className="w-3.5 h-3.5" />
+            )}
+            <span className="hidden sm:inline">{compactNodes ? '详细' : '精简'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setFullscreen((v) => !v)}
             title={fullscreen ? '退出全屏沉浸模式 (Esc)' : '进入全屏沉浸编辑模式'}
             aria-label={fullscreen ? '退出全屏编辑' : '全屏沉浸编辑'}
@@ -1709,8 +1745,28 @@ export function WorkflowCanvas({
                   </div>
 
                   {/* Header */}
-                  <div className="px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-1.5 border-b border-slate-100 dark:border-slate-800">
+                  <div
+                    className={`px-3 flex items-center justify-between gap-1.5 ${
+                      compactNodes
+                        ? 'py-2'
+                        : 'pt-2.5 pb-1.5 border-b border-slate-100 dark:border-slate-800'
+                    }`}
+                  >
                     <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          !rt || rt.status === 'pending'
+                            ? 'bg-slate-300 dark:bg-slate-600'
+                            : rt.status === 'running'
+                              ? 'bg-blue-500 animate-pulse'
+                              : rt.status === 'done'
+                                ? 'bg-emerald-500'
+                                : rt.status === 'skipped'
+                                  ? 'bg-slate-400'
+                                  : 'bg-red-500'
+                        }`}
+                        title={rt?.status || 'pending'}
+                      />
                       <span className="text-[10px] font-mono font-semibold text-blue-700 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/70 px-1.5 py-0.5 rounded tabular-nums shrink-0">
                         {String(idx + 1).padStart(2, '0')}
                       </span>
@@ -1726,23 +1782,39 @@ export function WorkflowCanvas({
                   </div>
 
                   {/* Agent Body */}
-                  <div className="px-3 py-2 flex items-center gap-2.5 min-w-0">
+                  <div
+                    className={`px-3 flex items-center gap-2 min-w-0 ${
+                      compactNodes
+                        ? 'pb-2 pt-0.5'
+                        : 'py-2 gap-2.5'
+                    }`}
+                  >
                     <AgentAvatar
                       name={ag?.name || 'Agent'}
                       avatarKey={ag?.avatarKey || ''}
                       size="sm"
                     />
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
-                        {ag?.name || '未选择 Agent'}
+                    <div className="min-w-0 flex-1 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
+                          {ag?.name || '未选择 Agent'}
+                        </div>
+                        {!compactNodes && (
+                          <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                            {shortModelName(ag?.model)}
+                          </div>
+                        )}
                       </div>
-                      <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
-                        {shortModelName(ag?.model)}
-                      </div>
+                      {compactNodes && rt && rt.status === 'done' && (
+                        <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400 tabular-nums shrink-0">
+                          {rt.latencyMs}ms
+                        </span>
+                      )}
                     </div>
                   </div>
 
                   {/* Runtime Footer */}
+                  {!compactNodes && (
                   <div className="px-3 py-1.5 border-t border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 rounded-b-xl flex items-center justify-between gap-2 text-[11px]">
                     {!rt || rt.status === 'pending' ? (
                       <span className="text-slate-400 dark:text-slate-500">等待执行</span>
@@ -1783,6 +1855,7 @@ export function WorkflowCanvas({
                       </>
                     )}
                   </div>
+                  )}
                 </div>
               );
             })}

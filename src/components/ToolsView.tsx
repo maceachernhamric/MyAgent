@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Pencil, Play, Plus, Terminal, Trash2, Webhook, X } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Pencil, Play, Plus, Search, Terminal, Trash2, Webhook, X } from 'lucide-react';
 import { TOOLS_CATALOG, LIMITS, ToolCatalogItem } from '../lib/toolsCatalog';
 import { parseCurlCommand } from '../lib/curlParser';
 import {
@@ -64,6 +64,33 @@ export function ToolsView({
   const [curlInput, setCurlInput] = useState('');
   const [curlNotice, setCurlNotice] = useState('');
   const [curlError, setCurlError] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [toolTypeFilter, setToolTypeFilter] = useState<'all' | 'builtin' | 'custom'>('all');
+
+  const filteredCustomTools = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return customTools;
+    return customTools.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        t.slug.toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q) ||
+        t.url.toLowerCase().includes(q) ||
+        t.method.toLowerCase().includes(q)
+    );
+  }, [customTools, searchQuery]);
+
+  const filteredBuiltinTools = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return TOOLS_CATALOG;
+    return TOOLS_CATALOG.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        t.id.toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q) ||
+        t.kind.toLowerCase().includes(q)
+    );
+  }, [searchQuery]);
 
   const selectedBuiltin: ToolCatalogItem | undefined =
     selected.kind === 'builtin'
@@ -226,8 +253,43 @@ export function ToolsView({
   return (
     <div className="p-6 lg:p-8 max-w-7xl mx-auto w-full grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
       {/* Left Tool Registry */}
-      <div className="lg:col-span-7 space-y-8">
+      <div className="lg:col-span-7 space-y-6">
+        {/* Search & Filter Toolbar */}
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="搜索内置工具或自定义接口（名称、标识、描述、URL）..."
+              className="w-full pl-9 pr-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+            />
+          </div>
+          <div className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg shrink-0 self-start sm:self-auto">
+            {[
+              { id: 'all' as const, label: `全部 ${filteredBuiltinTools.length + filteredCustomTools.length}` },
+              { id: 'custom' as const, label: `自定义 ${filteredCustomTools.length}` },
+              { id: 'builtin' as const, label: `内置 ${filteredBuiltinTools.length}` },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setToolTypeFilter(tab.id)}
+                className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap tabular-nums ${
+                  toolTypeFilter === tab.id
+                    ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
         {/* Custom Webhook Tools Section */}
+        {toolTypeFilter !== 'builtin' && (
         <section className="space-y-3">
           <div className="flex items-start justify-between gap-4">
             <div>
@@ -260,9 +322,13 @@ export function ToolsView({
                 可绑定公开 API（如查询天气、CRM 查单、飞书/Slack 通知），系统会自动限制仅访问公开网络地址并设定 10 秒超时保护。
               </p>
             </div>
+          ) : filteredCustomTools.length === 0 ? (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 text-center text-xs text-slate-500 dark:text-slate-400">
+              没有找到匹配的自定义接口，请尝试更换搜索词。
+            </div>
           ) : (
             <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900 overflow-hidden">
-              {customTools.map((tool) => {
+              {filteredCustomTools.map((tool) => {
                 const active = selected.kind === 'custom' && selected.id === tool.id;
                 return (
                   <div
@@ -355,8 +421,10 @@ export function ToolsView({
             </div>
           )}
         </section>
+        )}
 
         {/* Built-in Tools Registry */}
+        {toolTypeFilter !== 'custom' && (
         <section className="space-y-3">
           <div>
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -367,8 +435,13 @@ export function ToolsView({
             </p>
           </div>
 
+          {filteredBuiltinTools.length === 0 ? (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 text-center text-xs text-slate-500 dark:text-slate-400">
+              没有找到匹配的内置工具，请尝试更换搜索词。
+            </div>
+          ) : (
           <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900 overflow-hidden">
-            {TOOLS_CATALOG.map((tool) => {
+            {filteredBuiltinTools.map((tool) => {
               const active = selected.kind === 'builtin' && selected.id === tool.id;
               return (
                 <div
@@ -418,7 +491,9 @@ export function ToolsView({
               );
             })}
           </div>
+          )}
         </section>
+        )}
       </div>
 
       {/* Interactive Test Runner */}

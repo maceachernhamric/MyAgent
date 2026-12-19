@@ -16,6 +16,7 @@ import {
   Loader2,
   MessageSquare,
   Mic,
+  Minimize2,
   PanelRightClose,
   PanelRightOpen,
   Paperclip,
@@ -48,6 +49,13 @@ import { highlightSegments } from '../lib/kbRetrieval';
 import { AgentAvatar } from './AgentAvatar';
 import { ArenaComparePanel } from './ArenaComparePanel';
 import { PromptTemplateDrawer } from './PromptTemplateDrawer';
+import {
+  ContextCompressModal,
+  loadContextCompression,
+  saveContextCompression,
+  type ContextCompressionState,
+} from './ContextCompressModal';
+import { estimateTextTokens, formatTokenCount } from '../lib/tokenCost';
 
 export interface StreamingDraft {
   content: string;
@@ -77,7 +85,11 @@ interface PlaygroundViewProps {
   onSendMessage: (
     text: string,
     attachments?: ChatAttachmentPayload[],
-    options?: { jsonMode?: boolean; jsonSchema?: string }
+    options?: {
+      jsonMode?: boolean;
+      jsonSchema?: string;
+      contextCompression?: { summary: string; keepLastMessages: number } | null;
+    }
   ) => Promise<void>;
   onStopGeneration: () => void;
   onEditAndResend: (messageId: string, newText: string) => Promise<void>;
@@ -169,6 +181,8 @@ export function PlaygroundView({
   const [jsonMode, setJsonMode] = useState(false);
   const [jsonSchemaOpen, setJsonSchemaOpen] = useState(false);
   const [jsonSchema, setJsonSchema] = useState('');
+  const [compressOpen, setCompressOpen] = useState(false);
+  const [compressionState, setCompressionState] = useState<ContextCompressionState | null>(null);
   const [selectedMsgId, setSelectedMsgId] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
@@ -248,6 +262,22 @@ export function PlaygroundView({
       : inspectedMessage
         ? `${inspectedMessage.model} · ${inspectedMessage.latencyMs} ms`
         : '点击任意回复查看步骤详情';
+
+  useEffect(() => {
+    setCompressionState(loadContextCompression(activeConversationId));
+  }, [activeConversationId]);
+
+  const estContextTokens = useMemo(() => {
+    if (messages.length === 0) return 0;
+    if (compressionState) {
+      const kept = messages.slice(-compressionState.keepLastMessages);
+      return (
+        estimateTextTokens(compressionState.summary) +
+        kept.reduce((sum, m) => sum + estimateTextTokens(m.content), 0)
+      );
+    }
+    return messages.reduce((sum, m) => sum + estimateTextTokens(m.content), 0);
+  }, [messages, compressionState]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -745,6 +775,12 @@ export function PlaygroundView({
     await onSendMessage(finalPrompt, toSend.length > 0 ? toSend : undefined, {
       jsonMode,
       jsonSchema: jsonMode ? jsonSchema : undefined,
+      contextCompression: compressionState
+        ? {
+            summary: compressionState.summary,
+            keepLastMessages: compressionState.keepLastMessages,
+          }
+        : null,
     });
   };
 
@@ -1042,6 +1078,31 @@ export function PlaygroundView({
               >
                 <Columns2 className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">Arena 对比</span>
+              </button>
+              <button
+                type="button"
+                disabled={messages.length === 0}
+                onClick={() => setCompressOpen(true)}
+                title={
+                  compressionState
+                    ? `已启用上下文压缩（保留最近 ${Math.round(compressionState.keepLastMessages / 2)} 轮，约 ${formatTokenCount(estContextTokens)} Token）`
+                    : `压缩早期历史对话为摘要以节省 Token（当前约 ${formatTokenCount(estContextTokens)} Token）`
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 border ${
+                  compressionState
+                    ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
+                    : 'text-slate-600 dark:text-slate-300 border-transparent hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Minimize2 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">
+                  {compressionState ? '已压缩' : '上下文压缩'}
+                </span>
+                {messages.length > 0 && (
+                  <span className="font-mono text-[10px] opacity-80 tabular-nums hidden md:inline">
+                    {formatTokenCount(estContextTokens)}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -1965,8 +2026,27 @@ export function PlaygroundView({
           void onSendMessage(rendered, undefined, {
             jsonMode,
             jsonSchema: jsonMode ? jsonSchema : undefined,
+            contextCompression: compressionState
+              ? {
+                  summary: compressionState.summary,
+                  keepLastMessages: compressionState.keepLastMessages,
+                }
+              : null,
           });
           setInput('');
+        }}
+      />
+
+      <ContextCompressModal
+        key={`${activeConversationId || 'new'}-${compressOpen ? 'open' : 'closed'}`}
+        open={compressOpen}
+        onClose={() => setCompressOpen(false)}
+        messages={messages}
+        model={activeAgent?.model || 'gemini-3.5-flash-lite'}
+        current={compressionState}
+        onApply={(next) => {
+          setCompressionState(next);
+          saveContextCompression(activeConversationId, next);
         }}
       />
     </div>

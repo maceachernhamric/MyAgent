@@ -13,6 +13,7 @@ import {
   GitBranch,
   GitCompare,
   History,
+  Layers,
   Pause,
   Pencil,
   Pin,
@@ -55,6 +56,7 @@ import {
 } from '../lib/workflowGraph';
 import { WorkflowCanvas, type CanvasEdgeRuntime } from './WorkflowCanvas';
 import { WorkflowRunDiffModal } from './WorkflowRunDiffModal';
+import { WorkflowBatchModal, type BatchPreparedStep } from './WorkflowBatchModal';
 
 interface WorkflowsViewProps {
   workflows: WorkflowConfig[];
@@ -173,6 +175,7 @@ export function WorkflowsView({
   const [diffRunAId, setDiffRunAId] = useState<string | null>(null);
   const [diffRunBId, setDiffRunBId] = useState<string | null>(null);
   const [diffModalOpen, setDiffModalOpen] = useState(false);
+  const [batchOpen, setBatchOpen] = useState(false);
 
   const handleJsonFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -234,6 +237,33 @@ export function WorkflowsView({
     for (const a of agents) map.set(a.id, a);
     return map;
   }, [agents]);
+
+  const batchPreparedSteps = useMemo<BatchPreparedStep[]>(() => {
+    const activeSteps = draftSteps.length > 0 ? draftSteps : selectedWorkflow?.steps || [];
+    return activeSteps.map((step, idx) => {
+      const ag = agentMap.get(step.agentId) || agents[0];
+      const attachedDocs = ag
+        ? knowledgeDocs
+            .filter((d) => ag.knowledgeIds.includes(d.id))
+            .map((d) => ({ id: d.id, title: d.title, content: d.content }))
+        : [];
+      const attachedCustomTools = ag
+        ? customTools.filter((ct) => (ag.customToolIds || []).includes(ct.id))
+        : [];
+      return {
+        id: step.id,
+        label: step.label || `步骤 ${idx + 1}`,
+        agentName: ag?.name || 'Agent',
+        model: ag?.model || 'gemini-helium',
+        thinkingLevel: ag?.thinkingLevel || 'medium',
+        systemInstruction: ag?.systemInstruction || '',
+        enabledTools: ag?.enabledTools || [],
+        customTools: attachedCustomTools,
+        knowledgeDocs: attachedDocs,
+        instructionTemplate: step.instructionTemplate,
+      };
+    });
+  }, [draftSteps, selectedWorkflow, agentMap, agents, knowledgeDocs, customTools]);
 
   // Auto-advance step-by-step replay timer
   useEffect(() => {
@@ -1015,6 +1045,15 @@ export function WorkflowsView({
                       >
                         <Copy className="w-3.5 h-3.5" />
                         <span>克隆</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBatchOpen(true)}
+                        title="批量提交多条任务并导出汇总表"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 rounded-md hover:bg-blue-100 dark:hover:bg-blue-900/50 whitespace-nowrap"
+                      >
+                        <Layers className="w-3.5 h-3.5" />
+                        <span>批量执行</span>
                       </button>
                       <button
                         type="button"
@@ -1969,6 +2008,14 @@ export function WorkflowsView({
           setDiffRunAId(diffRunBId);
           setDiffRunBId(diffRunAId);
         }}
+      />
+
+      <WorkflowBatchModal
+        open={batchOpen}
+        onClose={() => setBatchOpen(false)}
+        workflowName={selectedWorkflow?.name || '工作流'}
+        preparedSteps={batchPreparedSteps}
+        edges={draftEdges}
       />
     </div>
   );

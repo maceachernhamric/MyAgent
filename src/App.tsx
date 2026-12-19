@@ -10,6 +10,8 @@ import {
   Menu,
   MessageSquare,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Search,
   Settings,
@@ -183,6 +185,20 @@ function WorkspaceApp() {
 
   const [section, setSection] = useState<NavSection>('agents');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('lingshu-sidebar-collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('lingshu-sidebar-collapsed', sidebarCollapsed ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [sidebarCollapsed]);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [workspaceSettings, setWorkspaceSettings] = useState<WorkspaceSettings>(() =>
@@ -962,6 +978,7 @@ function WorkspaceApp() {
       attachments?: ChatAttachmentPayload[];
       jsonMode?: boolean;
       jsonSchema?: string;
+      contextCompression?: { summary: string; keepLastMessages: number } | null;
     }
   ) => {
     if (!user || sendingMessage) return;
@@ -1023,12 +1040,14 @@ function WorkspaceApp() {
         currentCount = 0;
       }
 
-      const historyPayload = (options?.skipUserSave ? baseHistory.slice(0, -1) : baseHistory)
-        .slice(-16)
-        .map((m) => ({
-          role: m.role,
-          content: m.content,
-        }));
+      const baseSlice = options?.skipUserSave ? baseHistory.slice(0, -1) : baseHistory;
+      const keepLimit = options?.contextCompression
+        ? Math.max(2, options.contextCompression.keepLastMessages)
+        : 16;
+      const historyPayload = baseSlice.slice(-keepLimit).map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
 
       if (!options?.skipUserSave) {
         const savedUserMsg = await addMessage(user.uid, convId, {
@@ -1072,13 +1091,20 @@ function WorkspaceApp() {
         {
           model: agent.model,
           thinkingLevel: agent.thinkingLevel,
-          systemInstruction: options?.jsonMode
-            ? `${agent.systemInstruction || ''}\n\n【结构化输出约束】\n你必须仅返回严格合法的 JSON 对象或数组，不要包含任何额外的解释文本、前言、结语或注释。${
+          systemInstruction: (() => {
+            let sys = agent.systemInstruction || '';
+            if (options?.contextCompression?.summary?.trim()) {
+              sys = `${sys}\n\n【历史对话压缩摘要】\n${options.contextCompression.summary.trim()}`.trim();
+            }
+            if (options?.jsonMode) {
+              sys = `${sys}\n\n【结构化输出约束】\n你必须仅返回严格合法的 JSON 对象或数组，不要包含任何额外的解释文本、前言、结语或注释。${
                 options.jsonSchema?.trim()
                   ? `\n必须严格遵循以下 JSON 结构/字段要求：\n${options.jsonSchema.trim()}`
                   : ''
-              }`.trim()
-            : agent.systemInstruction,
+              }`.trim();
+            }
+            return sys;
+          })(),
           enabledTools: agent.enabledTools,
           knowledgeDocs: attachedDocs,
           customTools: attachedCustomTools,
@@ -1258,12 +1284,17 @@ function WorkspaceApp() {
   const handleSendMessage = async (
     text: string,
     attachments?: ChatAttachmentPayload[],
-    options?: { jsonMode?: boolean; jsonSchema?: string }
+    options?: {
+      jsonMode?: boolean;
+      jsonSchema?: string;
+      contextCompression?: { summary: string; keepLastMessages: number } | null;
+    }
   ) => {
     await runMessageStream(text, messages, {
       attachments,
       jsonMode: options?.jsonMode,
       jsonSchema: options?.jsonSchema,
+      contextCompression: options?.contextCompression,
     });
   };
 
@@ -1401,12 +1432,31 @@ function WorkspaceApp() {
     );
   }
 
-  const sidebarContent = (
+  const renderSidebarContent = (collapsed: boolean) => (
     <div className="flex flex-col h-full">
-      <div className="h-16 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
-        <span className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
-          灵枢 Agent
-        </span>
+      <div
+        className={`h-16 border-b border-slate-200 dark:border-slate-800 flex items-center shrink-0 ${
+          collapsed ? 'justify-center px-2' : 'justify-between px-4'
+        }`}
+      >
+        {!collapsed && (
+          <span className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
+            灵枢 Agent
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={() => setSidebarCollapsed((v) => !v)}
+          title={collapsed ? '展开侧边栏' : '折叠侧边栏为图标栏'}
+          aria-label={collapsed ? '展开侧边栏' : '折叠侧边栏'}
+          className="hidden lg:inline-flex items-center justify-center p-1.5 rounded-md text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+        >
+          {collapsed ? (
+            <PanelLeftOpen className="w-4 h-4" />
+          ) : (
+            <PanelLeftClose className="w-4 h-4" />
+          )}
+        </button>
         <button
           type="button"
           onClick={() => setMobileMenuOpen(false)}
@@ -1417,7 +1467,7 @@ function WorkspaceApp() {
         </button>
       </div>
 
-      <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
+      <nav className={`flex-1 ${collapsed ? 'p-2' : 'p-3'} space-y-1 overflow-y-auto`}>
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const active = section === item.id;
@@ -1425,65 +1475,105 @@ function WorkspaceApp() {
             <button
               key={item.id}
               type="button"
+              title={collapsed ? item.label : undefined}
+              aria-label={item.label}
               onClick={() => {
                 setSection(item.id);
                 setMobileMenuOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+              className={`w-full flex items-center rounded-lg transition-colors whitespace-nowrap ${
+                collapsed ? 'justify-center p-2.5' : 'gap-3 px-3 py-2.5'
+              } text-sm font-medium ${
                 active
                   ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800/70'
               }`}
             >
               <Icon className="w-4 h-4 shrink-0" />
-              <span>{item.label}</span>
+              {!collapsed && <span>{item.label}</span>}
             </button>
           );
         })}
       </nav>
 
-      <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2 shrink-0">
+      <div className={`${collapsed ? 'p-2' : 'p-3'} border-t border-slate-200 dark:border-slate-800 space-y-2 shrink-0`}>
         <button
           type="button"
           onClick={toggleTheme}
-          className="w-full flex items-center justify-between px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
+          title={collapsed ? (isDark ? '切换为浅色模式' : '切换为深色模式') : undefined}
+          aria-label={isDark ? '切换为浅色模式' : '切换为深色模式'}
+          className={`w-full flex items-center rounded-lg transition-colors text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 ${
+            collapsed ? 'justify-center p-2.5' : 'justify-between px-3 py-2'
+          }`}
         >
           <span className="inline-flex items-center gap-2">
             {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            <span>{isDark ? '浅色模式' : '深色模式'}</span>
+            {!collapsed && <span>{isDark ? '浅色模式' : '深色模式'}</span>}
           </span>
-          <span className="text-[11px] text-slate-400 dark:text-slate-500">
-            {isDark ? 'Dark' : 'Light'}
-          </span>
+          {!collapsed && (
+            <span className="text-[11px] text-slate-400 dark:text-slate-500">
+              {isDark ? 'Dark' : 'Light'}
+            </span>
+          )}
         </button>
 
-        <div className="flex items-center gap-2.5 px-2 py-2">
-          {user.photoURL ? (
-            <img
-              src={user.photoURL}
-              alt={user.displayName || '用户头像'}
-              referrerPolicy="no-referrer"
-              className="w-8 h-8 rounded-full border border-slate-200 dark:border-slate-700 object-cover shrink-0"
-            />
-          ) : (
-            <div className="w-8 h-8 rounded-full bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center justify-center shrink-0">
-              {(user.displayName || 'U').slice(0, 1).toUpperCase()}
-            </div>
-          )}
-          <div className="min-w-0 flex-1">
-            <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
-              {user.displayName || '工作台用户'}
-            </div>
+        {collapsed ? (
+          <div className="flex flex-col items-center gap-2 py-1">
+            {user.photoURL ? (
+              <img
+                src={user.photoURL}
+                alt={user.displayName || '用户头像'}
+                title={user.displayName || '工作台用户'}
+                referrerPolicy="no-referrer"
+                className="w-8 h-8 rounded-full border border-slate-200 dark:border-slate-700 object-cover shrink-0"
+              />
+            ) : (
+              <div
+                title={user.displayName || '工作台用户'}
+                className="w-8 h-8 rounded-full bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center justify-center shrink-0"
+              >
+                {(user.displayName || 'U').slice(0, 1).toUpperCase()}
+              </div>
+            )}
             <button
               type="button"
               onClick={handleSignOut}
-              className="mt-0.5 inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 transition-colors"
+              title="退出登录"
+              aria-label="退出登录"
+              className="p-1.5 rounded-md text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
             >
-              <LogOut className="w-3 h-3" />
-              <span>退出登录</span>
+              <LogOut className="w-3.5 h-3.5" />
             </button>
           </div>
-        </div>
+        ) : (
+          <div className="flex items-center gap-2.5 px-2 py-2">
+            {user.photoURL ? (
+              <img
+                src={user.photoURL}
+                alt={user.displayName || '用户头像'}
+                referrerPolicy="no-referrer"
+                className="w-8 h-8 rounded-full border border-slate-200 dark:border-slate-700 object-cover shrink-0"
+              />
+            ) : (
+              <div className="w-8 h-8 rounded-full bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center justify-center shrink-0">
+                {(user.displayName || 'U').slice(0, 1).toUpperCase()}
+              </div>
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
+                {user.displayName || '工作台用户'}
+              </div>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="mt-0.5 inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 transition-colors"
+              >
+                <LogOut className="w-3 h-3" />
+                <span>退出登录</span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -1491,8 +1581,12 @@ function WorkspaceApp() {
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:block w-60 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0 sticky top-0 h-screen">
-        {sidebarContent}
+      <aside
+        className={`hidden lg:block border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0 sticky top-0 h-screen transition-[width] duration-200 ${
+          sidebarCollapsed ? 'w-16' : 'w-60'
+        }`}
+      >
+        {renderSidebarContent(sidebarCollapsed)}
       </aside>
 
       {/* Mobile Drawer */}
@@ -1504,7 +1598,7 @@ function WorkspaceApp() {
             aria-hidden="true"
           />
           <aside className="relative w-64 max-w-[80vw] bg-white dark:bg-slate-900 h-full border-r border-slate-200 dark:border-slate-800 z-10">
-            {sidebarContent}
+            {renderSidebarContent(false)}
           </aside>
         </div>
       )}
