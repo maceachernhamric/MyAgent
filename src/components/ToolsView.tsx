@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { Pencil, Play, Plus, Trash2, Webhook, X } from 'lucide-react';
+import { Pencil, Play, Plus, Terminal, Trash2, Webhook, X } from 'lucide-react';
 import { TOOLS_CATALOG, LIMITS, ToolCatalogItem } from '../lib/toolsCatalog';
+import { parseCurlCommand } from '../lib/curlParser';
 import {
   CustomTool,
   CustomToolDraftInput,
@@ -59,6 +60,10 @@ export function ToolsView({
   const [saving, setSaving] = useState(false);
   const [editorError, setEditorError] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [curlOpen, setCurlOpen] = useState(false);
+  const [curlInput, setCurlInput] = useState('');
+  const [curlNotice, setCurlNotice] = useState('');
+  const [curlError, setCurlError] = useState('');
 
   const selectedBuiltin: ToolCatalogItem | undefined =
     selected.kind === 'builtin'
@@ -607,6 +612,84 @@ export function ToolsView({
               onSubmit={handleSaveTool}
               className="flex-1 overflow-y-auto px-6 py-6 space-y-5"
             >
+              {/* Quick cURL Import */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCurlOpen((v) => !v);
+                    setCurlError('');
+                    setCurlNotice('');
+                  }}
+                  className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100/70 dark:hover:bg-slate-800/70 transition-colors"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Terminal className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>粘贴 cURL 一键导入接口与参数</span>
+                  </span>
+                  <span className="text-[11px] text-blue-700 dark:text-blue-400">
+                    {curlOpen ? '收起' : '展开导入'}
+                  </span>
+                </button>
+                {curlOpen && (
+                  <div className="px-3.5 pb-3.5 space-y-2.5 border-t border-slate-200/80 dark:border-slate-700/80 pt-3">
+                    <textarea
+                      rows={4}
+                      value={curlInput}
+                      onChange={(e) => setCurlInput(e.target.value)}
+                      placeholder={`curl -X POST https://api.example.com/v1/search \\\n  -H "Authorization: Bearer YOUR_TOKEN" \\\n  -H "Content-Type: application/json" \\\n  -d '{"query":"灵枢","limit":5}'`}
+                      className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        自动识别请求方法、URL、请求头及 JSON/Query 参数类型
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCurlError('');
+                          setCurlNotice('');
+                          const parsed = parseCurlCommand(curlInput);
+                          if (parsed.error) {
+                            setCurlError(parsed.error);
+                            return;
+                          }
+                          setDraft((prev) => ({
+                            ...prev,
+                            name: parsed.draft.name || prev.name,
+                            slug: parsed.draft.slug || prev.slug,
+                            description: parsed.draft.description || prev.description,
+                            method: parsed.draft.method || prev.method,
+                            url: parsed.draft.url || prev.url,
+                            headers: parsed.draft.headers || prev.headers,
+                            parameters:
+                              parsed.draft.parameters && parsed.draft.parameters.length > 0
+                                ? parsed.draft.parameters
+                                : prev.parameters,
+                          }));
+                          setCurlNotice(
+                            `已成功导入 ${parsed.draft.method} 接口，提取 ${parsed.draft.headers?.length || 0} 个请求头、${parsed.draft.parameters?.length || 0} 个参数。${parsed.warnings.length ? `提示：${parsed.warnings.join('；')}` : ''}`
+                          );
+                        }}
+                        className="px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors"
+                      >
+                        解析并填充表单
+                      </button>
+                    </div>
+                    {curlError && (
+                      <p className="text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-md px-2.5 py-1.5">
+                        {curlError}
+                      </p>
+                    )}
+                    {curlNotice && (
+                      <p className="text-xs text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900 rounded-md px-2.5 py-1.5">
+                        {curlNotice}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">

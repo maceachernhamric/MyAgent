@@ -3,6 +3,8 @@ import {
   Copy,
   Download,
   FileJson,
+  LayoutGrid,
+  List,
   MessageSquare,
   Pencil,
   Pin,
@@ -66,7 +68,25 @@ export function AgentsView({
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'all' | AgentCategory>('all');
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [density, setDensity] = useState<'comfortable' | 'compact'>(() => {
+    try {
+      return window.localStorage.getItem('lingshu-agents-density') === 'compact'
+        ? 'compact'
+        : 'comfortable';
+    } catch {
+      return 'comfortable';
+    }
+  });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const toggleDensity = (next: 'comfortable' | 'compact') => {
+    setDensity(next);
+    try {
+      window.localStorage.setItem('lingshu-agents-density', next);
+    } catch {
+      // ignore storage issues
+    }
+  };
 
   const [wsSettings, setWsSettings] = useState(() => loadWorkspaceSettings());
   useEffect(() => {
@@ -176,6 +196,38 @@ export function AgentsView({
                 <Download className="w-3.5 h-3.5" />
                 <span>{importing ? '导入中...' : '导入模板'}</span>
               </button>
+              <div
+                className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-700 shrink-0"
+                role="group"
+                aria-label="视图密度切换"
+              >
+                <button
+                  type="button"
+                  title="舒适卡片视图"
+                  aria-label="舒适卡片视图"
+                  onClick={() => toggleDensity('comfortable')}
+                  className={`p-1.5 rounded-md transition-colors ${
+                    density === 'comfortable'
+                      ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="紧凑列表视图"
+                  aria-label="紧凑列表视图"
+                  onClick={() => toggleDensity('compact')}
+                  className={`p-1.5 rounded-md transition-colors ${
+                    density === 'compact'
+                      ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <List className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </>
           )}
         </div>
@@ -256,6 +308,110 @@ export function AgentsView({
           >
             重置筛选条件
           </button>
+        </div>
+      ) : density === 'compact' ? (
+        <div className="mt-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 font-medium">
+                  <th className="text-left px-3.5 py-2 whitespace-nowrap">Agent</th>
+                  <th className="text-left px-3 py-2 whitespace-nowrap">分类</th>
+                  <th className="text-left px-3 py-2 whitespace-nowrap">模型</th>
+                  <th className="text-right px-3 py-2 whitespace-nowrap">工具 / 文档</th>
+                  <th className="text-right px-3 py-2 whitespace-nowrap hidden lg:table-cell">调用 / 预估费用</th>
+                  <th className="text-right px-3.5 py-2 whitespace-nowrap">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {filtered.map((agent) => {
+                  const usage = agentUsageMap.get(agent.id);
+                  return (
+                    <tr
+                      key={agent.id}
+                      className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+                    >
+                      <td className="px-3.5 py-2 whitespace-nowrap">
+                        <div className="flex items-center gap-2.5">
+                          <AgentAvatar name={agent.name} avatarKey={agent.avatarKey} size="sm" />
+                          <span className="font-semibold text-slate-900 dark:text-slate-100">
+                            {agent.name}
+                          </span>
+                          {agent.pinned && (
+                            <Pin className="w-3 h-3 text-amber-500 shrink-0" />
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {CATEGORY_LABELS[agent.category] || '自定义'}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {agent.model === 'gemini-helium' ? 'Helium' : 'Flash Lite'}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap">
+                        {agent.enabledTools.length} / {agent.knowledgeIds.length}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap hidden lg:table-cell">
+                        {usage ? (
+                          <>
+                            {usage.count} 次 · ~{formatTokenCount(usage.tokens)} ·{' '}
+                            <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                              {formatCost(usage.costUsd, costCurrency, pricing.usdToCny)}
+                            </span>
+                          </>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td className="px-3.5 py-2 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => onChat(agent)}
+                            className="px-2 py-1 text-[11px] font-medium text-white bg-blue-700 rounded hover:bg-blue-800 transition-colors"
+                          >
+                            对话
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onTogglePin(agent)}
+                            title={agent.pinned ? '取消置顶' : '置顶'}
+                            className="p-1 text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            {agent.pinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onEdit(agent)}
+                            title="编辑"
+                            className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDuplicate(agent)}
+                            title="克隆"
+                            className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDelete(agent.id)}
+                            title="删除"
+                            className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded hover:bg-red-50 dark:hover:bg-red-950/50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         </div>
       ) : (
         <div className="mt-6 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">

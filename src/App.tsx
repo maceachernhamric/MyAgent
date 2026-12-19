@@ -960,6 +960,8 @@ function WorkspaceApp() {
       skipUserSave?: boolean;
       overrideConvId?: string | null;
       attachments?: ChatAttachmentPayload[];
+      jsonMode?: boolean;
+      jsonSchema?: string;
     }
   ) => {
     if (!user || sendingMessage) return;
@@ -1070,7 +1072,13 @@ function WorkspaceApp() {
         {
           model: agent.model,
           thinkingLevel: agent.thinkingLevel,
-          systemInstruction: agent.systemInstruction,
+          systemInstruction: options?.jsonMode
+            ? `${agent.systemInstruction || ''}\n\n【结构化输出约束】\n你必须仅返回严格合法的 JSON 对象或数组，不要包含任何额外的解释文本、前言、结语或注释。${
+                options.jsonSchema?.trim()
+                  ? `\n必须严格遵循以下 JSON 结构/字段要求：\n${options.jsonSchema.trim()}`
+                  : ''
+              }`.trim()
+            : agent.systemInstruction,
           enabledTools: agent.enabledTools,
           knowledgeDocs: attachedDocs,
           customTools: attachedCustomTools,
@@ -1249,9 +1257,14 @@ function WorkspaceApp() {
 
   const handleSendMessage = async (
     text: string,
-    attachments?: ChatAttachmentPayload[]
+    attachments?: ChatAttachmentPayload[],
+    options?: { jsonMode?: boolean; jsonSchema?: string }
   ) => {
-    await runMessageStream(text, messages, { attachments });
+    await runMessageStream(text, messages, {
+      attachments,
+      jsonMode: options?.jsonMode,
+      jsonSchema: options?.jsonSchema,
+    });
   };
 
   const handleEditAndResend = async (messageId: string, newText: string) => {

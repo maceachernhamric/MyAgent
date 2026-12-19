@@ -16,6 +16,7 @@ import {
   Loader2,
   Magnet,
   Maximize2,
+  Minimize2,
   Minus,
   Plus,
   Redo2,
@@ -214,6 +215,16 @@ export function WorkflowCanvas({
   });
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [alignGuides, setAlignGuides] = useState<{ x: number[]; y: number[] }>({ x: [], y: [] });
+  const [fullscreen, setFullscreen] = useState(false);
+
+  useEffect(() => {
+    if (!fullscreen) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFullscreen(false);
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [fullscreen]);
 
   useEffect(() => {
     try {
@@ -755,7 +766,13 @@ export function WorkflowCanvas({
     : [];
 
   return (
-    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col">
+    <div
+      className={
+        fullscreen
+          ? 'fixed inset-0 z-40 bg-white dark:bg-slate-900 flex flex-col overflow-hidden'
+          : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col'
+      }
+    >
       {/* Toolbar */}
       <div className="relative z-30 px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2">
@@ -1008,6 +1025,25 @@ export function WorkflowCanvas({
             })}
           </div>
 
+          <button
+            type="button"
+            onClick={() => setFullscreen((v) => !v)}
+            title={fullscreen ? '退出全屏沉浸模式 (Esc)' : '进入全屏沉浸编辑模式'}
+            aria-label={fullscreen ? '退出全屏编辑' : '全屏沉浸编辑'}
+            className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap ${
+              fullscreen
+                ? 'text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 border-blue-300 dark:border-blue-800'
+                : 'text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700'
+            }`}
+          >
+            {fullscreen ? (
+              <Minimize2 className="w-3.5 h-3.5" />
+            ) : (
+              <Maximize2 className="w-3.5 h-3.5" />
+            )}
+            <span className="hidden sm:inline">{fullscreen ? '退出全屏' : '全屏'}</span>
+          </button>
+
           <div ref={exportMenuRef} className="relative">
             <button
               type="button"
@@ -1117,7 +1153,11 @@ export function WorkflowCanvas({
       </div>
 
       {/* Main Split: Canvas + Right Inspector */}
-      <div className="flex flex-col xl:flex-row min-h-[520px] xl:h-[580px]">
+      <div
+        className={`flex flex-col xl:flex-row ${
+          fullscreen ? 'flex-1 min-h-0' : 'min-h-[520px] xl:h-[580px]'
+        }`}
+      >
         {/* Interactive Dot-Grid Viewport */}
         <div
           ref={viewportRef}

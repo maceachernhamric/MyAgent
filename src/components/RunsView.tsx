@@ -10,7 +10,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertTriangle, CheckCircle2, Coins, Download, RotateCcw, Search, Settings2, Trash2, X, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Coins, Download, RotateCcw, Rows3, Search, Settings2, Trash2, X, XCircle } from 'lucide-react';
 import { RunLog } from '../types/agent';
 import { TOOL_NAME_MAP } from '../lib/toolsCatalog';
 import { getMillis } from '../lib/firestoreService';
@@ -83,6 +83,27 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
   const [pricing, setPricing] = useState<TokenPricingConfig>(() => loadPricingConfig());
   const [wsSettings, setWsSettings] = useState(() => loadWorkspaceSettings());
   const [pricingOpen, setPricingOpen] = useState(false);
+  const [density, setDensity] = useState<'comfortable' | 'compact'>(() => {
+    try {
+      return window.localStorage.getItem('lingshu-runs-density') === 'compact'
+        ? 'compact'
+        : 'comfortable';
+    } catch {
+      return 'comfortable';
+    }
+  });
+
+  const toggleDensity = () => {
+    setDensity((prev) => {
+      const next = prev === 'compact' ? 'comfortable' : 'compact';
+      try {
+        window.localStorage.setItem('lingshu-runs-density', next);
+      } catch {
+        // ignore storage issues
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
     return subscribeWorkspaceSettings((next) => {
@@ -1074,6 +1095,19 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
           </div>
           <button
             type="button"
+            onClick={toggleDensity}
+            title={density === 'compact' ? '切换为舒适行高' : '切换为紧凑密度视图'}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+              density === 'compact'
+                ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Rows3 className="w-3.5 h-3.5" />
+            <span>{density === 'compact' ? '紧凑' : '舒适'}</span>
+          </button>
+          <button
+            type="button"
             disabled={filtered.length === 0}
             onClick={handleExportCsv}
             title="导出当前筛选结果（Excel 兼容 UTF-8 BOM）"
@@ -1109,39 +1143,40 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-sm border-collapse">
+            <table className={`w-full border-collapse ${density === 'compact' ? 'text-xs' : 'text-sm'}`}>
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-xs font-medium text-slate-500 dark:text-slate-400">
-                  <th className="text-left px-4 py-3 whitespace-nowrap">时间</th>
-                  <th className="text-left px-4 py-3 whitespace-nowrap">Agent / 工作流</th>
-                  <th className="text-left px-4 py-3">输入摘要</th>
-                  <th className="text-left px-4 py-3 whitespace-nowrap">状态</th>
-                  <th className="text-right px-4 py-3 whitespace-nowrap">工具调用</th>
-                  <th className="text-right px-4 py-3 whitespace-nowrap">引用数</th>
-                  <th className="text-right px-4 py-3 whitespace-nowrap hidden xl:table-cell">预估 Token</th>
-                  <th className="text-right px-4 py-3 whitespace-nowrap hidden xl:table-cell">预估费用</th>
-                  <th className="text-right px-4 py-3 whitespace-nowrap">耗时 (ms)</th>
+                  <th className={`text-left px-4 ${density === 'compact' ? 'py-2' : 'py-3'} whitespace-nowrap`}>时间</th>
+                  <th className={`text-left px-4 ${density === 'compact' ? 'py-2' : 'py-3'} whitespace-nowrap`}>Agent / 工作流</th>
+                  <th className={`text-left px-4 ${density === 'compact' ? 'py-2' : 'py-3'}`}>输入摘要</th>
+                  <th className={`text-left px-4 ${density === 'compact' ? 'py-2' : 'py-3'} whitespace-nowrap`}>状态</th>
+                  <th className={`text-right px-4 ${density === 'compact' ? 'py-2' : 'py-3'} whitespace-nowrap`}>工具调用</th>
+                  <th className={`text-right px-4 ${density === 'compact' ? 'py-2' : 'py-3'} whitespace-nowrap`}>引用数</th>
+                  <th className={`text-right px-4 ${density === 'compact' ? 'py-2' : 'py-3'} whitespace-nowrap hidden xl:table-cell`}>预估 Token</th>
+                  <th className={`text-right px-4 ${density === 'compact' ? 'py-2' : 'py-3'} whitespace-nowrap hidden xl:table-cell`}>预估费用</th>
+                  <th className={`text-right px-4 ${density === 'compact' ? 'py-2' : 'py-3'} whitespace-nowrap`}>耗时 (ms)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {filtered.map((run) => {
                   const est = runTokenMap.get(run.id) || estimateRunTokens(run, pricing);
+                  const cellPy = density === 'compact' ? 'py-1.5' : 'py-2.5';
                   return (
                   <tr
                     key={run.id}
                     onClick={() => setSelectedRun(run)}
                     className="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors"
                   >
-                    <td className="px-4 py-2.5 text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                    <td className={`px-4 ${cellPy} text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap`}>
                       {formatDateTime(run)}
                     </td>
-                    <td className="px-4 py-2.5 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap max-w-[180px] truncate">
+                    <td className={`px-4 ${cellPy} font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap max-w-[180px] truncate`}>
                       {run.agentName}
                     </td>
-                    <td className="px-4 py-2.5 text-slate-600 dark:text-slate-300 max-w-md truncate">
+                    <td className={`px-4 ${cellPy} text-slate-600 dark:text-slate-300 max-w-md truncate`}>
                       {run.promptPreview || '—'}
                     </td>
-                    <td className="px-4 py-2.5 whitespace-nowrap">
+                    <td className={`px-4 ${cellPy} whitespace-nowrap`}>
                       {run.status === 'success' ? (
                         <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
                           <CheckCircle2 className="w-3.5 h-3.5" />
@@ -1154,19 +1189,19 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
                         </span>
                       )}
                     </td>
-                    <td className="px-4 py-2.5 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
+                    <td className={`px-4 ${cellPy} text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums`}>
                       {run.toolCallCount}
                     </td>
-                    <td className="px-4 py-2.5 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
+                    <td className={`px-4 ${cellPy} text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums`}>
                       {run.citationCount}
                     </td>
-                    <td className="px-4 py-2.5 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums hidden xl:table-cell">
+                    <td className={`px-4 ${cellPy} text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums hidden xl:table-cell`}>
                       {formatTokenCount(est.totalTokens)}
                     </td>
-                    <td className="px-4 py-2.5 text-right font-mono text-xs text-emerald-700 dark:text-emerald-400 tabular-nums hidden xl:table-cell whitespace-nowrap">
+                    <td className={`px-4 ${cellPy} text-right font-mono text-xs text-emerald-700 dark:text-emerald-400 tabular-nums hidden xl:table-cell whitespace-nowrap`}>
                       {formatCost(est.costUsd, currency, pricing.usdToCny)}
                     </td>
-                    <td className="px-4 py-2.5 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
+                    <td className={`px-4 ${cellPy} text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums`}>
                       {run.latencyMs}
                     </td>
                   </tr>

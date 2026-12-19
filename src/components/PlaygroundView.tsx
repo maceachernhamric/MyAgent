@@ -9,6 +9,7 @@ import {
   Copy,
   ExternalLink,
   FileDown,
+  FileJson,
   FileText,
   FlaskConical,
   Image as ImageIcon,
@@ -73,7 +74,11 @@ interface PlaygroundViewProps {
   onSelectConversation: (conversationId: string) => void;
   onNewConversation: () => void;
   onDeleteConversation: (conversationId: string) => void;
-  onSendMessage: (text: string, attachments?: ChatAttachmentPayload[]) => Promise<void>;
+  onSendMessage: (
+    text: string,
+    attachments?: ChatAttachmentPayload[],
+    options?: { jsonMode?: boolean; jsonSchema?: string }
+  ) => Promise<void>;
   onStopGeneration: () => void;
   onEditAndResend: (messageId: string, newText: string) => Promise<void>;
   onRetryLastResponse: () => Promise<void>;
@@ -103,6 +108,22 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function inspectJsonResponse(content: string): { isJson: boolean; valid: boolean; formatted: string } {
+  const trimmed = String(content || '').trim();
+  if (!trimmed) return { isJson: false, valid: false, formatted: '' };
+  const fenceMatch = trimmed.match(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i);
+  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+  if (!(candidate.startsWith('{') || candidate.startsWith('['))) {
+    return { isJson: false, valid: false, formatted: '' };
+  }
+  try {
+    const parsed = JSON.parse(candidate);
+    return { isJson: true, valid: true, formatted: JSON.stringify(parsed, null, 2) };
+  } catch {
+    return { isJson: true, valid: false, formatted: '' };
+  }
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -145,6 +166,9 @@ export function PlaygroundView({
   const [traceOpen, setTraceOpen] = useState(true);
   const [arenaMode, setArenaMode] = useState(false);
   const [templateOpen, setTemplateOpen] = useState(false);
+  const [jsonMode, setJsonMode] = useState(false);
+  const [jsonSchemaOpen, setJsonSchemaOpen] = useState(false);
+  const [jsonSchema, setJsonSchema] = useState('');
   const [selectedMsgId, setSelectedMsgId] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
@@ -718,7 +742,10 @@ export function PlaygroundView({
     setPendingAttachments([]);
     setAttachmentError('');
     setSelectedMsgId(null);
-    await onSendMessage(finalPrompt, toSend.length > 0 ? toSend : undefined);
+    await onSendMessage(finalPrompt, toSend.length > 0 ? toSend : undefined, {
+      jsonMode,
+      jsonSchema: jsonMode ? jsonSchema : undefined,
+    });
   };
 
   const handleConfirmEdit = async (messageId: string) => {
@@ -1291,6 +1318,37 @@ export function PlaygroundView({
                       </div>
                     </div>
 
+                    {(() => {
+                      const jsonCheck = inspectJsonResponse(msg.content);
+                      if (!jsonCheck.isJson) return null;
+                      return (
+                        <div
+                          className={`mb-3 px-3 py-1.5 rounded-lg border flex flex-wrap items-center justify-between gap-2 text-[11px] ${
+                            jsonCheck.valid
+                              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800/70 text-emerald-800 dark:text-emerald-300'
+                              : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800/70 text-amber-800 dark:text-amber-300'
+                          }`}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <span className="inline-flex items-center gap-1.5 font-medium">
+                            <FileJson className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              {jsonCheck.valid ? 'JSON 结构化校验通过' : '检测到 JSON 片段，但语法解析未通过'}
+                            </span>
+                          </span>
+                          {jsonCheck.valid && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopy(`${msg.id}-json`, jsonCheck.formatted)}
+                              className="font-medium hover:underline"
+                            >
+                              {copiedMsgId === `${msg.id}-json` ? '已复制格式化 JSON' : '复制格式化 JSON'}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
+
                     <div className="agent-markdown break-words">
                       <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
                     </div>
@@ -1577,6 +1635,28 @@ export function PlaygroundView({
               </div>
             )}
 
+            {jsonMode && jsonSchemaOpen && (
+              <div className="p-3 rounded-xl bg-blue-50/60 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800/70 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-medium text-blue-800 dark:text-blue-300">
+                  <span>可选 JSON 字段结构要求（留空则由模型自动设计结构）</span>
+                  <button
+                    type="button"
+                    onClick={() => setJsonSchemaOpen(false)}
+                    className="text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    收起
+                  </button>
+                </div>
+                <textarea
+                  rows={3}
+                  value={jsonSchema}
+                  onChange={(e) => setJsonSchema(e.target.value)}
+                  placeholder='{"summary": "一句话总结", "highlights": ["要点1"], "score": 0-100}'
+                  className="w-full px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                />
+              </div>
+            )}
+
             <div className="flex items-end gap-2.5">
               <input
                 ref={fileInputRef}
@@ -1628,6 +1708,25 @@ export function PlaygroundView({
                 className="inline-flex items-center justify-center w-11 h-11 text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 transition-colors shrink-0"
               >
                 <Braces className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                disabled={sending}
+                onClick={() => {
+                  const next = !jsonMode;
+                  setJsonMode(next);
+                  setJsonSchemaOpen(next);
+                }}
+                title={jsonMode ? '已开启强制结构化 JSON 输出模式（点击关闭）' : '开启强制结构化 JSON 输出模式'}
+                aria-label="结构化 JSON 模式"
+                className={`inline-flex items-center justify-center gap-1 h-11 px-2.5 border rounded-xl text-xs font-mono transition-colors shrink-0 ${
+                  jsonMode
+                    ? 'bg-blue-700 text-white border-blue-700'
+                    : 'text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50'
+                }`}
+              >
+                <FileJson className="w-4 h-4" />
+                <span className="hidden sm:inline">JSON</span>
               </button>
               <textarea
                 rows={2}
@@ -1863,7 +1962,10 @@ export function PlaygroundView({
         disabled={sending}
         onInsert={(rendered) => setInput(rendered)}
         onSendNow={(rendered) => {
-          void onSendMessage(rendered);
+          void onSendMessage(rendered, undefined, {
+            jsonMode,
+            jsonSchema: jsonMode ? jsonSchema : undefined,
+          });
           setInput('');
         }}
       />

@@ -29,6 +29,8 @@ export function KnowledgeView({
   onDelete,
 }: KnowledgeViewProps) {
   const [search, setSearch] = useState('');
+  const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
+  const [refStatusFilter, setRefStatusFilter] = useState<'all' | 'referenced' | 'unbound'>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
@@ -101,17 +103,6 @@ export function KnowledgeView({
     );
   }, [retrievalScopeDocs, retrievalQuery, retrievalTopK, chunkSize, chunkOverlap]);
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return docs;
-    return docs.filter(
-      (d) =>
-        d.title.toLowerCase().includes(q) ||
-        d.category.toLowerCase().includes(q) ||
-        d.content.toLowerCase().includes(q)
-    );
-  }, [docs, search]);
-
   const refCountMap = useMemo(() => {
     const map = new Map<string, number>();
     for (const agent of agents) {
@@ -121,6 +112,37 @@ export function KnowledgeView({
     }
     return map;
   }, [agents]);
+
+  const availableCategories = useMemo(() => {
+    const set = new Set<string>();
+    for (const d of docs) {
+      if (d.category) set.add(d.category);
+    }
+    return Array.from(set);
+  }, [docs]);
+
+  const unboundCount = useMemo(
+    () => docs.filter((d) => (refCountMap.get(d.id) || 0) === 0).length,
+    [docs, refCountMap]
+  );
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return docs.filter((d) => {
+      if (selectedCategories.length > 0 && !selectedCategories.includes(d.category)) {
+        return false;
+      }
+      const refs = refCountMap.get(d.id) || 0;
+      if (refStatusFilter === 'referenced' && refs === 0) return false;
+      if (refStatusFilter === 'unbound' && refs > 0) return false;
+      if (!q) return true;
+      return (
+        d.title.toLowerCase().includes(q) ||
+        d.category.toLowerCase().includes(q) ||
+        d.content.toLowerCase().includes(q)
+      );
+    });
+  }, [docs, search, selectedCategories, refStatusFilter, refCountMap]);
 
   const openCreate = () => {
     setSelectedId(null);
@@ -368,6 +390,70 @@ export function KnowledgeView({
               className="w-full pl-9 pr-3 py-1.5 text-sm border border-slate-200 dark:border-slate-700 rounded-lg bg-slate-50 dark:bg-slate-800 focus:bg-white dark:focus:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
             />
           </div>
+
+          {docs.length > 0 && (
+            <div className="space-y-2">
+              {/* Reference status segmented control */}
+              <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px]">
+                {[
+                  { id: 'all' as const, label: `全部 ${docs.length}` },
+                  { id: 'referenced' as const, label: `已引用 ${docs.length - unboundCount}` },
+                  { id: 'unbound' as const, label: `未绑定 ${unboundCount}` },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setRefStatusFilter(opt.id)}
+                    className={`flex-1 py-1 px-1.5 rounded-md font-medium transition-colors whitespace-nowrap tabular-nums ${
+                      refStatusFilter === opt.id
+                        ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : opt.id === 'unbound' && unboundCount > 0
+                          ? 'text-amber-700 dark:text-amber-400 hover:bg-white/60 dark:hover:bg-slate-700/50'
+                          : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Multi-tag category chips */}
+              {availableCategories.length > 1 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {availableCategories.map((cat) => {
+                    const active = selectedCategories.includes(cat);
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() =>
+                          setSelectedCategories((prev) =>
+                            prev.includes(cat) ? prev.filter((c) => c !== cat) : [...prev, cat]
+                          )
+                        }
+                        className={`px-2 py-0.5 text-[11px] rounded-full border transition-colors ${
+                          active
+                            ? 'bg-blue-700 border-blue-700 text-white font-medium'
+                            : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600'
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    );
+                  })}
+                  {selectedCategories.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCategories([])}
+                      className="px-1.5 py-0.5 text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    >
+                      清空标签
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 max-h-56 lg:max-h-none">
@@ -402,17 +488,19 @@ export function KnowledgeView({
                   <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
                     {doc.title}
                   </div>
-                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-1.5">
                     <span>{doc.category}</span>
                     <span aria-hidden="true">·</span>
                     <span className="tabular-nums">{doc.charCount} 字</span>
-                    {refs > 0 && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="tabular-nums text-blue-700 dark:text-blue-400">
-                          {refs} 个 Agent 引用
-                        </span>
-                      </>
+                    <span aria-hidden="true">·</span>
+                    {refs > 0 ? (
+                      <span className="tabular-nums text-blue-700 dark:text-blue-400">
+                        {refs} 个 Agent 引用
+                      </span>
+                    ) : (
+                      <span className="text-amber-700 dark:text-amber-400">
+                        未绑定 Agent
+                      </span>
                     )}
                   </div>
                 </button>
