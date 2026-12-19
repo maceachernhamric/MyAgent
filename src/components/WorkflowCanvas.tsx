@@ -5,13 +5,16 @@ import {
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
+  CircleDot,
   Download,
   FileCode2,
   FileImage,
   GitBranch,
+  Grid3x3,
   LayoutGrid,
   LayoutTemplate,
   Loader2,
+  Magnet,
   Maximize2,
   Minus,
   Plus,
@@ -19,6 +22,7 @@ import {
   Save,
   SkipForward,
   Sparkles,
+  Square,
   Trash2,
   Undo2,
   X,
@@ -179,6 +183,25 @@ export function WorkflowCanvas({
   const [dragNode, setDragNode] = useState<DragNodeState | null>(null);
   const [dragWire, setDragWire] = useState<DragWireState | null>(null);
   const [panState, setPanState] = useState<PanState | null>(null);
+  const [gridMode, setGridMode] = useState<'dots' | 'lines' | 'none'>(() => {
+    try {
+      const saved = window.localStorage.getItem('lingshu-canvas-grid');
+      if (saved === 'dots' || saved === 'lines' || saved === 'none') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'dots';
+  });
+  const [snapEnabled, setSnapEnabled] = useState(true);
+  const [alignGuides, setAlignGuides] = useState<{ x: number[]; y: number[] }>({ x: [], y: [] });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('lingshu-canvas-grid', gridMode);
+    } catch {
+      // ignore storage errors
+    }
+  }, [gridMode]);
 
   const stepsRef = useRef(steps);
   const edgesRef = useRef(edges);
@@ -235,6 +258,20 @@ export function WorkflowCanvas({
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [templateMenuOpen, exportMenuOpen]);
+
+  // Smooth Ctrl/Cmd + wheel zoom on canvas viewport
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const handleWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.08 : -0.08;
+      setZoom((z) => Math.max(0.5, Math.min(1.5, Number((z + delta).toFixed(2)))));
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, []);
 
   const agentMap = useMemo(() => {
     const map = new Map<string, AgentConfig>();
@@ -311,12 +348,84 @@ export function WorkflowCanvas({
       if (dragNode) {
         const dx = (e.clientX - dragNode.startClientX) / zoom;
         const dy = (e.clientY - dragNode.startClientY) / zoom;
-        const nextX = clampCoord(dragNode.originX + dx, 16, 3600);
-        const nextY = clampCoord(dragNode.originY + dy, 16, 3600);
+        let nextX = clampCoord(dragNode.originX + dx, 16, 3600);
+        let nextY = clampCoord(dragNode.originY + dy, 16, 3600);
         const moved = dragNode.moved || Math.abs(dx) > 2 || Math.abs(dy) > 2;
         if (moved && !dragNode.moved) {
           setDragNode((prev) => (prev ? { ...prev, moved: true } : null));
         }
+
+        if (snapEnabled) {
+          const SNAP_THRESHOLD = 8;
+          const peers = stepsRef.current.filter((s) => s.id !== dragNode.stepId);
+          const xGuides: number[] = [];
+          const yGuides: number[] = [];
+
+          // Find closest X alignment (left, center, right)
+          let bestDx = SNAP_THRESHOLD + 1;
+          let snappedX = nextX;
+          let matchedXLine: number | null = null;
+          const candXPoints = [
+            { offset: 0, val: nextX },
+            { offset: NODE_WIDTH / 2, val: nextX + NODE_WIDTH / 2 },
+            { offset: NODE_WIDTH, val: nextX + NODE_WIDTH },
+          ];
+          for (const peer of peers) {
+            const px = peer.x ?? 48;
+            const peerXs = [px, px + NODE_WIDTH / 2, px + NODE_WIDTH];
+            for (const c of candXPoints) {
+              for (const tx of peerXs) {
+                const dist = Math.abs(c.val - tx);
+                if (dist <= SNAP_THRESHOLD && dist < bestDx) {
+                  bestDx = dist;
+                  snappedX = Math.round(tx - c.offset);
+                  matchedXLine = tx;
+                }
+              }
+            }
+          }
+          if (matchedXLine !== null) {
+            nextX = clampCoord(snappedX, 16, 3600);
+            xGuides.push(matchedXLine);
+          } else {
+            nextX = clampCoord(Math.round(nextX / 8) * 8, 16, 3600);
+          }
+
+          // Find closest Y alignment (top, center, bottom)
+          let bestDy = SNAP_THRESHOLD + 1;
+          let snappedY = nextY;
+          let matchedYLine: number | null = null;
+          const candYPoints = [
+            { offset: 0, val: nextY },
+            { offset: NODE_HEIGHT / 2, val: nextY + NODE_HEIGHT / 2 },
+            { offset: NODE_HEIGHT, val: nextY + NODE_HEIGHT },
+          ];
+          for (const peer of peers) {
+            const py = peer.y ?? 48;
+            const peerYs = [py, py + NODE_HEIGHT / 2, py + NODE_HEIGHT];
+            for (const c of candYPoints) {
+              for (const ty of peerYs) {
+                const dist = Math.abs(c.val - ty);
+                if (dist <= SNAP_THRESHOLD && dist < bestDy) {
+                  bestDy = dist;
+                  snappedY = Math.round(ty - c.offset);
+                  matchedYLine = ty;
+                }
+              }
+            }
+          }
+          if (matchedYLine !== null) {
+            nextY = clampCoord(snappedY, 16, 3600);
+            yGuides.push(matchedYLine);
+          } else {
+            nextY = clampCoord(Math.round(nextY / 8) * 8, 16, 3600);
+          }
+
+          setAlignGuides({ x: xGuides, y: yGuides });
+        } else if (alignGuides.x.length > 0 || alignGuides.y.length > 0) {
+          setAlignGuides({ x: [], y: [] });
+        }
+
         onChangeGraph(
           stepsRef.current.map((s) =>
             s.id === dragNode.stepId ? { ...s, x: nextX, y: nextY } : s
@@ -380,6 +489,7 @@ export function WorkflowCanvas({
 
       setDragNode(null);
       setPanState(null);
+      setAlignGuides({ x: [], y: [] });
     };
 
     window.addEventListener('mousemove', handleMove);
@@ -722,38 +832,37 @@ export function WorkflowCanvas({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <div className="inline-flex items-center border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 overflow-hidden">
-            <button
-              type="button"
-              onClick={() => setZoom((z) => Math.max(0.55, Number((z - 0.1).toFixed(2))))}
-              aria-label="缩小画布"
-              className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700"
-            >
-              <Minus className="w-3 h-3" />
-            </button>
-            <span className="px-2 text-[11px] font-mono text-slate-600 dark:text-slate-300 tabular-nums">
-              {Math.round(zoom * 100)}%
-            </span>
-            <button
-              type="button"
-              onClick={() => setZoom((z) => Math.min(1.4, Number((z + 0.1).toFixed(2))))}
-              aria-label="放大画布"
-              className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700"
-            >
-              <Plus className="w-3 h-3" />
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setPan({ x: 16, y: 16 });
-                setZoom(steps.length >= 4 ? 0.85 : 0.95);
-              }}
-              aria-label="重置视图"
-              title="重置视图"
-              className="p-1.5 border-l border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700"
-            >
-              <Maximize2 className="w-3 h-3" />
-            </button>
+          {/* Grid Background Switcher */}
+          <div
+            className="inline-flex items-center p-0.5 border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800"
+            role="group"
+            aria-label="画布背景网格切换"
+          >
+            {(
+              [
+                { id: 'dots' as const, label: '点阵网格', Icon: CircleDot },
+                { id: 'lines' as const, label: '方格网格', Icon: Grid3x3 },
+                { id: 'none' as const, label: '纯色背景', Icon: Square },
+              ] as const
+            ).map(({ id, label, Icon }) => {
+              const active = gridMode === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  title={label}
+                  aria-label={label}
+                  onClick={() => setGridMode(id)}
+                  className={`p-1.5 rounded transition-colors ${
+                    active
+                      ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                </button>
+              );
+            })}
           </div>
 
           <div ref={exportMenuRef} className="relative">
@@ -881,9 +990,13 @@ export function WorkflowCanvas({
               });
             }
           }}
-          className={`relative flex-1 overflow-hidden select-none min-h-[420px] bg-slate-50 dark:bg-slate-950 bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] dark:bg-[radial-gradient(#334155_1px,transparent_1px)] [background-size:20px_20px] ${
-            panState ? 'cursor-grabbing' : 'cursor-grab'
-          }`}
+          className={`relative flex-1 overflow-hidden select-none min-h-[420px] bg-slate-50 dark:bg-slate-950 ${
+            gridMode === 'dots'
+              ? 'bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] dark:bg-[radial-gradient(#334155_1px,transparent_1px)] [background-size:20px_20px]'
+              : gridMode === 'lines'
+                ? 'bg-[linear-gradient(to_right,rgba(148,163,184,0.18)_1px,transparent_1px),linear-gradient(to_bottom,rgba(148,163,184,0.18)_1px,transparent_1px)] dark:bg-[linear-gradient(to_right,rgba(71,85,105,0.28)_1px,transparent_1px),linear-gradient(to_bottom,rgba(71,85,105,0.28)_1px,transparent_1px)] [background-size:24px_24px]'
+                : ''
+          } ${panState ? 'cursor-grabbing' : 'cursor-grab'}`}
         >
           {/* Floating Notice Banner */}
           {(canvasNotice || topology.hasCycle) && (
@@ -1224,6 +1337,34 @@ export function WorkflowCanvas({
                   className="stroke-blue-600 dark:stroke-blue-400"
                 />
               )}
+
+              {/* Magnetic snap alignment guide lines */}
+              {alignGuides.x.map((gx) => (
+                <line
+                  key={`guide-x-${gx}`}
+                  x1={gx}
+                  y1={0}
+                  x2={gx}
+                  y2={worldSize.height}
+                  stroke="#3b82f6"
+                  strokeWidth={1.25 / zoom}
+                  strokeDasharray={`${5 / zoom} ${4 / zoom}`}
+                  strokeOpacity={0.85}
+                />
+              ))}
+              {alignGuides.y.map((gy) => (
+                <line
+                  key={`guide-y-${gy}`}
+                  x1={0}
+                  y1={gy}
+                  x2={worldSize.width}
+                  y2={gy}
+                  stroke="#3b82f6"
+                  strokeWidth={1.25 / zoom}
+                  strokeDasharray={`${5 / zoom} ${4 / zoom}`}
+                  strokeOpacity={0.85}
+                />
+              ))}
             </svg>
 
             {/* Clickable Midpoint Condition Badges */}
@@ -1458,6 +1599,111 @@ export function WorkflowCanvas({
                 </div>
               );
             })}
+          </div>
+
+          {/* Floating Bottom-Left Zoom & Magnetic Snap Control Dock */}
+          <div
+            onMouseDown={(e) => e.stopPropagation()}
+            className="absolute bottom-3 left-3 z-20 inline-flex items-center gap-1.5 px-2 py-1.5 rounded-xl bg-white/92 dark:bg-slate-900/92 backdrop-blur-sm border border-slate-200 dark:border-slate-700 shadow-sm"
+          >
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.1).toFixed(2))))}
+              aria-label="缩小画布"
+              title="缩小画布"
+              className="p-1 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+            <input
+              type="range"
+              min={0.5}
+              max={1.5}
+              step={0.05}
+              value={zoom}
+              onChange={(e) => setZoom(Number(e.target.value))}
+              aria-label="画布缩放比例"
+              className="w-20 sm:w-24 h-1.5 accent-blue-700 dark:accent-blue-500 cursor-pointer"
+            />
+            <button
+              type="button"
+              onClick={() => setZoom(1)}
+              title="点击重置为 100%"
+              className="min-w-[40px] px-1 py-0.5 text-[11px] font-mono font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded tabular-nums"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.min(1.5, Number((z + 0.1).toFixed(2))))}
+              aria-label="放大画布"
+              title="放大画布"
+              className="p-1 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+
+            <span className="h-4 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" aria-hidden="true" />
+
+            <button
+              type="button"
+              onClick={() => {
+                const rect = viewportRef.current?.getBoundingClientRect();
+                if (!rect || steps.length === 0) {
+                  setPan({ x: 24, y: 24 });
+                  setZoom(0.95);
+                  return;
+                }
+                let minX = Infinity;
+                let minY = Infinity;
+                let maxX = -Infinity;
+                let maxY = -Infinity;
+                for (const s of steps) {
+                  const sx = s.x ?? 48;
+                  const sy = s.y ?? 48;
+                  if (sx < minX) minX = sx;
+                  if (sy < minY) minY = sy;
+                  if (sx + NODE_WIDTH > maxX) maxX = sx + NODE_WIDTH;
+                  if (sy + NODE_HEIGHT > maxY) maxY = sy + NODE_HEIGHT;
+                }
+                const pad = 48;
+                const boxW = Math.max(200, maxX - minX);
+                const boxH = Math.max(120, maxY - minY);
+                const fitZoom = Math.max(
+                  0.5,
+                  Math.min(
+                    1.2,
+                    Math.min((rect.width - pad * 2) / boxW, (rect.height - pad * 2) / boxH)
+                  )
+                );
+                const nextZoom = Number(fitZoom.toFixed(2));
+                setZoom(nextZoom);
+                setPan({
+                  x: Math.round((rect.width - boxW * nextZoom) / 2 - minX * nextZoom),
+                  y: Math.round((rect.height - boxH * nextZoom) / 2 - minY * nextZoom),
+                });
+              }}
+              aria-label="适应画布"
+              title="适应画布并居中显示全部节点"
+              className="p-1 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSnapEnabled((v) => !v)}
+              aria-label={snapEnabled ? '关闭自动吸附对齐' : '开启自动吸附对齐'}
+              title={snapEnabled ? '自动吸附与对齐辅助线：已开启' : '自动吸附与对齐辅助线：已关闭'}
+              className={`inline-flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
+                snapEnabled
+                  ? 'text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/70'
+                  : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Magnet className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">吸附</span>
+            </button>
           </div>
         </div>
 
