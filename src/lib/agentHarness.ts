@@ -17,6 +17,7 @@ export interface AgentHarnessConfig {
   // 4. Evaluator-Optimizer self-check gate
   verifyEnabled: boolean;
   verifyCriteria: string;
+  autoReviseOnFail: boolean;
   // 5. AGENTS.md-style persistent rules / playbook memory
   playbookRules: string;
 }
@@ -34,6 +35,7 @@ export const DEFAULT_HARNESS_CONFIG: AgentHarnessConfig = {
   blockedKeywords: [],
   verifyEnabled: false,
   verifyCriteria: '结论需有明确依据、条理清晰且无明显幻觉或前后矛盾。',
+  autoReviseOnFail: false,
   playbookRules: '',
 };
 
@@ -60,12 +62,13 @@ export const HARNESS_PRESETS: HarnessPresetMeta[] = [
       requireCitation: false,
       verifyEnabled: false,
       verifyCriteria: '结论需有明确依据、条理清晰且无明显幻觉或前后矛盾。',
+      autoReviseOnFail: false,
     },
   },
   {
     id: 'rigorous',
     label: '严谨调研',
-    desc: '6 轮深挖 + 强制引用来源 + 核验闭环',
+    desc: '6 轮深挖 + 强制引用来源 + 核验与自动修订',
     config: {
       enabled: true,
       presetId: 'rigorous',
@@ -77,6 +80,7 @@ export const HARNESS_PRESETS: HarnessPresetMeta[] = [
       requireCitation: true,
       verifyEnabled: true,
       verifyCriteria: '所有关键事实与数字须标注来源依据；对于未证实信息必须显式声明不确定。',
+      autoReviseOnFail: true,
     },
   },
   {
@@ -94,12 +98,13 @@ export const HARNESS_PRESETS: HarnessPresetMeta[] = [
       requireCitation: false,
       verifyEnabled: false,
       verifyCriteria: '直接给出最精炼准确的答案，避免冗余铺陈。',
+      autoReviseOnFail: false,
     },
   },
   {
     id: 'compliance',
     label: '安全合规',
-    desc: '强制引用 + 自动核验 + 严格防越界',
+    desc: '强制引用 + 自动核验修订 + 严格防越界',
     config: {
       enabled: true,
       presetId: 'compliance',
@@ -111,6 +116,7 @@ export const HARNESS_PRESETS: HarnessPresetMeta[] = [
       requireCitation: true,
       verifyEnabled: true,
       verifyCriteria: '不得给出未经证实的承诺或医疗/法律/投资绝对化建议；须客观标注依据与边界。',
+      autoReviseOnFail: true,
     },
   },
 ];
@@ -173,6 +179,10 @@ export function normalizeHarnessConfig(raw?: Partial<AgentHarnessConfig> | null)
       typeof raw.verifyCriteria === 'string' && raw.verifyCriteria.trim()
         ? raw.verifyCriteria.trim().slice(0, 600)
         : DEFAULT_HARNESS_CONFIG.verifyCriteria,
+    autoReviseOnFail:
+      typeof raw.autoReviseOnFail === 'boolean'
+        ? raw.autoReviseOnFail
+        : DEFAULT_HARNESS_CONFIG.autoReviseOnFail,
     playbookRules:
       typeof raw.playbookRules === 'string' ? raw.playbookRules.slice(0, 3000) : '',
   };
@@ -214,6 +224,7 @@ export function getHarnessBadgeLabel(cfg: AgentHarnessConfig): string {
   if (preset) return `Harness · ${preset.label}`;
   const flags: string[] = [`${cfg.maxToolRounds}轮`];
   if (cfg.verifyEnabled) flags.push('核验');
+  if (cfg.autoReviseOnFail) flags.push('修订');
   if (cfg.requireCitation) flags.push('引用');
   return `Harness · ${flags.join('/')}`;
 }

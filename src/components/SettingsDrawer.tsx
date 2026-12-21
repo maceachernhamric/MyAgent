@@ -39,8 +39,11 @@ import {
 import {
   ParsedWorkspaceBackup,
   buildWorkspaceBackup,
+  collectSavedHarnesses,
   parseWorkspaceBackup,
 } from '../lib/workspaceBackup';
+import { saveAgentHarness } from '../lib/agentHarness';
+import { loadCustomPromptTemplates, saveCustomPromptTemplates } from '../lib/promptTemplates';
 import { downloadJsonFile } from '../lib/configPortability';
 
 interface SettingsDrawerProps {
@@ -195,8 +198,34 @@ export function SettingsDrawer({
         };
         commitSave(merged, '已恢复备份并同步工作区偏好');
       }
+      let harnessesRestored = 0;
+      if (backupPreview.harnesses) {
+        const entries = Object.entries(backupPreview.harnesses);
+        for (const [agentId, cfg] of entries) {
+          saveAgentHarness(agentId, cfg);
+          harnessesRestored += 1;
+        }
+      }
+      let templatesAdded = 0;
+      if (backupPreview.promptTemplates && backupPreview.promptTemplates.length > 0) {
+        const existing = loadCustomPromptTemplates();
+        const existingIds = new Set(existing.map((t) => t.id));
+        const existingNames = new Set(existing.map((t) => t.name));
+        const merged = [...existing];
+        for (const tpl of backupPreview.promptTemplates) {
+          if (existingIds.has(tpl.id) || existingNames.has(tpl.name)) continue;
+          merged.push(tpl);
+          existingIds.add(tpl.id);
+          existingNames.add(tpl.name);
+          templatesAdded += 1;
+        }
+        saveCustomPromptTemplates(merged);
+      }
+      const extras: string[] = [];
+      if (harnessesRestored > 0) extras.push(`${harnessesRestored} 条 Harness 策略`);
+      if (templatesAdded > 0) extras.push(`${templatesAdded} 条变量模板`);
       setRestoreResult(
-        `恢复完成：新增 ${res.agentsAdded} 个 Agent、${res.workflowsAdded} 条工作流、${res.docsAdded} 篇文档、${res.suitesAdded} 个评测集、${res.toolsAdded} 个工具。`
+        `恢复完成：新增 ${res.agentsAdded} 个 Agent、${res.workflowsAdded} 条工作流、${res.docsAdded} 篇文档、${res.suitesAdded} 个评测集、${res.toolsAdded} 个工具${extras.length > 0 ? `，以及 ${extras.join('、')}` : ''}。`
       );
       setBackupPreview(null);
     } catch (err) {
@@ -680,16 +709,18 @@ export function SettingsDrawer({
                     一键全量导出工作区备份
                   </h3>
                   <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                    将当前所有 Agent 配置、协作工作流、知识库文档、评测集、自定义工具以及偏好设置打包为单个 JSON 文件，方便本地归档或跨账号迁移。
+                    将当前所有 Agent 配置、协作工作流、知识库文档、评测集、自定义工具、Harness 策略、变量模板库以及偏好设置打包为单个 JSON 文件，方便本地归档或跨账号迁移。
                   </p>
                 </div>
-                <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+                <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
                   {[
                     { label: 'Agent', count: agents.length },
                     { label: '工作流', count: workflows.length },
                     { label: '知识文档', count: knowledgeDocs.length },
                     { label: '评测集', count: evalSuites.length },
                     { label: '自定义工具', count: customTools.length },
+                    { label: 'Harness 策略', count: Object.keys(collectSavedHarnesses()).length },
+                    { label: '变量模板', count: loadCustomPromptTemplates().length },
                   ].map((item) => (
                     <div
                       key={item.label}
@@ -766,6 +797,12 @@ export function SettingsDrawer({
                       <span>文档: {backupPreview.knowledgeDocs.length}</span>
                       <span>评测集: {backupPreview.evalSuites.length}</span>
                       <span>工具: {backupPreview.customTools.length}</span>
+                      {backupPreview.harnesses && (
+                        <span>Harness: {Object.keys(backupPreview.harnesses).length}</span>
+                      )}
+                      {backupPreview.promptTemplates && backupPreview.promptTemplates.length > 0 && (
+                        <span>模板: {backupPreview.promptTemplates.length}</span>
+                      )}
                       {backupPreview.settings && <span>含工作区偏好</span>}
                     </div>
                     <div className="flex items-center gap-2">

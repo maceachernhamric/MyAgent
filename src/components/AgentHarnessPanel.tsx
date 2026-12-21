@@ -286,6 +286,22 @@ export function AgentHarnessPanel({ value, onChange }: AgentHarnessPanelProps) {
             placeholder="例如：回答必须包含可执行步骤、引用依据且不含虚构数据"
             className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 resize-y"
           />
+          <label className="flex items-start gap-2.5 text-xs cursor-pointer pt-1">
+            <input
+              type="checkbox"
+              checked={value.autoReviseOnFail}
+              onChange={(e) => patch({ autoReviseOnFail: e.target.checked })}
+              className="mt-0.5 accent-blue-700 rounded"
+            />
+            <span>
+              <span className="font-medium text-slate-800 dark:text-slate-200 block">
+                校验未通过时自动带反馈修订 1 次
+              </span>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                当本地硬规则（引用/必含词/屏蔽词）或 AI 核验未通过时，将具体问题作为反馈自动重答并复核
+              </span>
+            </span>
+          </label>
         </div>
 
         {/* 4. AGENTS.md Playbook Memory */}

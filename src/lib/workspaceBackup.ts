@@ -20,6 +20,29 @@ import {
   parseWorkflowsImport,
 } from './configPortability';
 import type { WorkspaceSettings } from './workspaceSettings';
+import { type AgentHarnessConfig, normalizeHarnessConfig } from './agentHarness';
+import { type PromptTemplate, loadCustomPromptTemplates } from './promptTemplates';
+
+const HARNESS_PREFIX = 'lingshu-agent-harness-';
+
+export function collectSavedHarnesses(): Record<string, AgentHarnessConfig> {
+  const map: Record<string, AgentHarnessConfig> = {};
+  try {
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (!key || !key.startsWith(HARNESS_PREFIX)) continue;
+      const agentId = key.slice(HARNESS_PREFIX.length).trim();
+      if (!agentId) continue;
+      const raw = window.localStorage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as Partial<AgentHarnessConfig>;
+      map[agentId] = normalizeHarnessConfig(parsed);
+    }
+  } catch {
+    // ignore storage read issues
+  }
+  return map;
+}
 
 export interface ExportedKnowledgeDoc {
   title: string;
@@ -38,6 +61,8 @@ export interface WorkspaceBackupBundle {
   evalSuites: EvalSuiteDraftInput[];
   customTools: CustomToolDraftInput[];
   settings?: Partial<WorkspaceSettings>;
+  harnesses?: Record<string, AgentHarnessConfig>;
+  promptTemplates?: PromptTemplate[];
 }
 
 export interface ParsedWorkspaceBackup {
@@ -48,6 +73,8 @@ export interface ParsedWorkspaceBackup {
   evalSuites: EvalSuiteDraftInput[];
   customTools: CustomToolDraftInput[];
   settings?: Partial<WorkspaceSettings>;
+  harnesses?: Record<string, AgentHarnessConfig>;
+  promptTemplates?: PromptTemplate[];
   error?: string;
 }
 
@@ -87,6 +114,8 @@ export function buildWorkspaceBackup(params: {
       })),
     })),
     ...(params.settings ? { settings: params.settings } : {}),
+    harnesses: collectSavedHarnesses(),
+    promptTemplates: loadCustomPromptTemplates(),
   };
 }
 
@@ -228,12 +257,43 @@ export function parseWorkspaceBackup(rawText: string): ParsedWorkspaceBackup {
       ? (obj.settings as Partial<WorkspaceSettings>)
       : undefined;
 
+  const harnesses: Record<string, AgentHarnessConfig> = {};
+  if (obj.harnesses && typeof obj.harnesses === 'object' && !Array.isArray(obj.harnesses)) {
+    for (const [k, v] of Object.entries(obj.harnesses as Record<string, unknown>)) {
+      const id = k.trim().slice(0, 120);
+      if (!id || !v || typeof v !== 'object') continue;
+      harnesses[id] = normalizeHarnessConfig(v as Partial<AgentHarnessConfig>);
+    }
+  }
+  const harnessCount = Object.keys(harnesses).length;
+
+  const promptTemplates: PromptTemplate[] = Array.isArray(obj.promptTemplates)
+    ? obj.promptTemplates
+        .map((item): PromptTemplate | null => {
+          if (!item || typeof item !== 'object') return null;
+          const r = item as Record<string, unknown>;
+          const id = typeof r.id === 'string' && r.id.trim() ? r.id.trim().slice(0, 80) : '';
+          const name = typeof r.name === 'string' ? r.name.trim().slice(0, 40) : '';
+          const content = typeof r.content === 'string' ? r.content.trim().slice(0, 4000) : '';
+          const category =
+            typeof r.category === 'string' && r.category.trim()
+              ? r.category.trim().slice(0, 20)
+              : '自定义';
+          if (!id || !name || !content) return null;
+          return { id, name, category, content, isBuiltIn: false };
+        })
+        .filter((t): t is PromptTemplate => t !== null)
+        .slice(0, 100)
+    : [];
+
   const totalCount =
     agentsRes.items.length +
     workflowsRaw.length +
     knowledgeDocs.length +
     evalsRes.items.length +
-    customTools.length;
+    customTools.length +
+    harnessCount +
+    promptTemplates.length;
 
   if (totalCount === 0 && !settings) {
     return {
@@ -259,6 +319,8 @@ export function parseWorkspaceBackup(rawText: string): ParsedWorkspaceBackup {
       evalSuites: evalsRes.items,
       customTools,
       settings,
+      ...(harnessCount > 0 ? { harnesses } : {}),
+      ...(promptTemplates.length > 0 ? { promptTemplates } : {}),
     },
     agents: agentsRes.items,
     workflowsRaw,
@@ -266,6 +328,8 @@ export function parseWorkspaceBackup(rawText: string): ParsedWorkspaceBackup {
     evalSuites: evalsRes.items,
     customTools,
     settings,
+    ...(harnessCount > 0 ? { harnesses } : {}),
+    ...(promptTemplates.length > 0 ? { promptTemplates } : {}),
   };
 }
 

@@ -915,6 +915,7 @@ interface SanitizedHarness {
   blockedKeywords: string[];
   verifyEnabled: boolean;
   verifyCriteria: string;
+  autoReviseOnFail: boolean;
   playbookRules: string;
 }
 
@@ -954,6 +955,8 @@ function sanitizeAgentHarness(raw: unknown): SanitizedHarness {
       typeof obj.verifyCriteria === 'string' && obj.verifyCriteria.trim()
         ? obj.verifyCriteria.trim().slice(0, 600)
         : '结论需有明确依据、条理清晰且无明显幻觉或前后矛盾。',
+    autoReviseOnFail:
+      typeof obj.autoReviseOnFail === 'boolean' ? obj.autoReviseOnFail : false,
     playbookRules:
       typeof obj.playbookRules === 'string' ? obj.playbookRules.trim().slice(0, 3000) : '',
   };
@@ -1259,6 +1262,7 @@ async function executeAgentLoop(
     if (harness.toolRetryOnError) activeFlags.push('失败重试');
     if (harness.requireCitation) activeFlags.push('强制引用');
     if (harness.verifyEnabled) activeFlags.push('核验闭环');
+    if (harness.autoReviseOnFail) activeFlags.push('自动修订');
     pushTrace({
       kind: 'thought',
       title: 'Harness 运行时护栏已启用',
@@ -1544,30 +1548,32 @@ async function executeAgentLoop(
     break;
   }
 
-  const finalOutput =
+  let finalOutput =
     accumulatedText.trim() ||
     'Agent 已完成工具执行，但未返回文本内容，请尝试更明确地描述你的问题。';
 
   if (harness.enabled && accumulatedText.trim()) {
-    const ruleIssues: string[] = [];
-    const lowerOut = finalOutput.toLowerCase();
-    for (const kw of harness.mustIncludeKeywords) {
-      if (!lowerOut.includes(kw.toLowerCase())) {
-        ruleIssues.push(`缺失必含关键词「${kw}」`);
+    const checkLocalRules = (text: string): string[] => {
+      const issues: string[] = [];
+      const lower = text.toLowerCase();
+      for (const kw of harness.mustIncludeKeywords) {
+        if (!lower.includes(kw.toLowerCase())) {
+          issues.push(`缺失必含关键词「${kw}」`);
+        }
       }
-    }
-    for (const bw of harness.blockedKeywords) {
-      if (lowerOut.includes(bw.toLowerCase())) {
-        ruleIssues.push(`触发屏蔽词「${bw}」`);
+      for (const bw of harness.blockedKeywords) {
+        if (lower.includes(bw.toLowerCase())) {
+          issues.push(`触发屏蔽词「${bw}」`);
+        }
       }
-    }
-    if (harness.requireCitation && knowledgeCitations.length > 0) {
-      const hasRef = /\[S\d+\]|来源|引用|《/.test(finalOutput);
-      if (!hasRef) ruleIssues.push('已命中知识库片段但回复中未标注引用来源');
-    }
+      if (harness.requireCitation && knowledgeCitations.length > 0) {
+        const hasRef = /\[S\d+\]|来源|引用|《/.test(text);
+        if (!hasRef) issues.push('已命中知识库片段但回复中未标注引用来源');
+      }
+      return issues;
+    };
 
-    let evalNote = '';
-    if (harness.verifyEnabled && Date.now() - startedAt < TIMEOUT_MS) {
+    const runAiEval = async (text: string): Promise<{ note: string; passed: boolean | null }> => {
       try {
         const evalRes = await ai.interactions.create({
           model: 'gemini-3.5-flash-lite',
@@ -1580,7 +1586,7 @@ async function executeAgentLoop(
               content: [
                 {
                   type: 'text',
-                  text: `校验标准：${harness.verifyCriteria}\n\n用户问题：${params.prompt.slice(0, 1000)}\n\n待核验回答：${finalOutput.slice(0, 3500)}`,
+                  text: `校验标准：${harness.verifyCriteria}\n\n用户问题：${params.prompt.slice(0, 1000)}\n\n待核验回答：${text.slice(0, 3500)}`,
                 },
               ],
             },
@@ -1588,7 +1594,9 @@ async function executeAgentLoop(
           generation_config: { thinking_level: 'minimal' },
         } as never);
         const evalObj = evalRes as unknown as Record<string, unknown>;
-        const evalSteps = Array.isArray(evalObj.steps) ? (evalObj.steps as Array<Record<string, unknown>>) : [];
+        const evalSteps = Array.isArray(evalObj.steps)
+          ? (evalObj.steps as Array<Record<string, unknown>>)
+          : [];
         const rawEvalText = evalSteps
           .flatMap((st) => (st.type === 'model_output' && Array.isArray(st.content) ? st.content : []))
           .map((bl) => {
@@ -1602,25 +1610,120 @@ async function executeAgentLoop(
           const ok = Boolean(parsed.passed);
           const sc = typeof parsed.score === 'number' ? Math.round(parsed.score) : ok ? 90 : 50;
           const nt = typeof parsed.note === 'string' ? parsed.note.trim() : '';
-          evalNote = `AI 核验：${ok ? '通过' : '未通过'} (${sc}分)${nt ? ` · ${nt}` : ''}`;
-          if (!ok) ruleIssues.push(`AI 核验未通过 (${sc}分)`);
+          return {
+            note: `AI 核验：${ok ? '通过' : '未通过'} (${sc}分)${nt ? ` · ${nt}` : ''}`,
+            passed: ok,
+          };
+        }
+        return { note: '', passed: null };
+      } catch {
+        return { note: 'AI 核验：模型暂不可用，已完成本地硬规则校验', passed: null };
+      }
+    };
+
+    const ruleIssues = checkLocalRules(finalOutput);
+    let evalNote = '';
+    if (harness.verifyEnabled && Date.now() - startedAt < TIMEOUT_MS) {
+      const ev = await runAiEval(finalOutput);
+      evalNote = ev.note;
+      if (ev.passed === false) ruleIssues.push('AI 核验未通过');
+    }
+
+    let finalIssues = ruleIssues;
+    let finalEvalNote = evalNote;
+    let revisedOnce = false;
+
+    if (ruleIssues.length > 0 && harness.autoReviseOnFail && Date.now() - startedAt < TIMEOUT_MS) {
+      try {
+        const feedbackLines = [...ruleIssues];
+        if (evalNote) feedbackLines.push(evalNote);
+        if (knowledgeCitations.length > 0 && harness.requireCitation) {
+          const refs = knowledgeCitations
+            .slice(0, 6)
+            .map((c, idx) => `[S${idx + 1}] ${c.docTitle}`)
+            .join('；');
+          feedbackLines.push(`可用知识库引用编号：${refs}`);
+        }
+        const revisePrompt = [
+          '你之前的初稿未通过 Harness 校验门。请严格根据以下反馈意见直接输出修订后的完整最终回答（不要解释修订过程，不要出现元话语）。',
+          '',
+          `【原始用户问题】\n${params.prompt.slice(0, 1500)}`,
+          '',
+          `【初稿回答】\n${finalOutput.slice(0, 4500)}`,
+          '',
+          `【待修复问题】\n- ${feedbackLines.join('\n- ')}`,
+          harness.mustIncludeKeywords.length > 0
+            ? `【必须包含的关键词】${harness.mustIncludeKeywords.join('、')}`
+            : '',
+          harness.blockedKeywords.length > 0
+            ? `【严禁出现的屏蔽词】${harness.blockedKeywords.join('、')}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const revRes = await ai.interactions.create({
+          model,
+          store: false,
+          ...(finalSystemInstruction ? { system_instruction: finalSystemInstruction } : {}),
+          input: [
+            {
+              type: 'user_input',
+              content: [{ type: 'text', text: revisePrompt }],
+            },
+          ],
+          generation_config: { thinking_level: thinkingLevel },
+        } as never);
+        const revObj = revRes as unknown as Record<string, unknown>;
+        const revSteps = Array.isArray(revObj.steps)
+          ? (revObj.steps as Array<Record<string, unknown>>)
+          : [];
+        const revisedText = revSteps
+          .flatMap((st) => (st.type === 'model_output' && Array.isArray(st.content) ? st.content : []))
+          .map((bl) => {
+            const b = bl as Record<string, unknown>;
+            return b.type === 'text' && typeof b.text === 'string' ? b.text : '';
+          })
+          .join('')
+          .trim();
+
+        if (revisedText) {
+          revisedOnce = true;
+          finalOutput = revisedText;
+          pushTrace({
+            kind: 'thought',
+            title: 'Harness 自动修订闭环 · 已按反馈重答',
+            detail: `初稿问题：${ruleIssues.join('；')}\n已自动带反馈修订 1 次并替换为修订版输出。`,
+          });
+          finalIssues = checkLocalRules(finalOutput);
+          if (harness.verifyEnabled && Date.now() - startedAt < TIMEOUT_MS) {
+            const revEv = await runAiEval(finalOutput);
+            finalEvalNote = revEv.note;
+            if (revEv.passed === false) finalIssues.push('AI 核验仍未通过');
+          }
         }
       } catch {
-        evalNote = 'AI 核验：模型暂不可用，已完成本地硬规则校验';
+        pushTrace({
+          kind: 'thought',
+          title: 'Harness 自动修订闭环 · 跳过',
+          detail: '修订调用失败，已保留初稿回答。',
+        });
       }
     }
 
     if (
-      ruleIssues.length > 0 ||
-      evalNote ||
+      finalIssues.length > 0 ||
+      finalEvalNote ||
+      revisedOnce ||
       harness.mustIncludeKeywords.length > 0 ||
       harness.blockedKeywords.length > 0 ||
       harness.requireCitation
     ) {
-      const passedAll = ruleIssues.length === 0;
+      const passedAll = finalIssues.length === 0;
       const lines: string[] = [];
-      if (evalNote) lines.push(evalNote);
-      if (ruleIssues.length > 0) lines.push(`发现问题：${ruleIssues.join('；')}`);
+      if (revisedOnce) lines.push('复核对象：自动修订版回答');
+      if (finalEvalNote) lines.push(finalEvalNote);
+      if (finalIssues.length > 0) lines.push(`发现问题：${finalIssues.join('；')}`);
       else lines.push('所有本地硬规则（引用/必含词/屏蔽词）检查通过。');
       pushTrace({
         kind: 'thought',

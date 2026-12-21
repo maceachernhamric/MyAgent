@@ -21,8 +21,11 @@ import {
   PanelRightOpen,
   Paperclip,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
   RotateCcw,
+  Search,
   Send,
   Settings2,
   ShieldCheck,
@@ -195,7 +198,79 @@ export function PlaygroundView({
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
+  const [convSearch, setConvSearch] = useState('');
+  const [pinnedConvIds, setPinnedConvIds] = useState<string[]>(() => {
+    try {
+      const raw = window.localStorage.getItem('lingshu-conv-pins');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
+  const [convTitleOverrides, setConvTitleOverrides] = useState<Record<string, string>>(() => {
+    try {
+      const raw = window.localStorage.getItem('lingshu-conv-titles');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, string>)
+        : {};
+    } catch {
+      return {};
+    }
+  });
+  const [renamingConvId, setRenamingConvId] = useState<string | null>(null);
+  const [renamingText, setRenamingText] = useState('');
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  const togglePinConv = (id: string) => {
+    setPinnedConvIds((prev) => {
+      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [id, ...prev];
+      try {
+        window.localStorage.setItem('lingshu-conv-pins', JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const commitRenameConv = (id: string) => {
+    const trimmed = renamingText.trim().slice(0, 60);
+    setRenamingConvId(null);
+    setRenamingText('');
+    setConvTitleOverrides((prev) => {
+      const next = { ...prev };
+      if (trimmed) next[id] = trimmed;
+      else delete next[id];
+      try {
+        window.localStorage.setItem('lingshu-conv-titles', JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const getConvDisplayTitle = (conv: ConversationSummary) =>
+    convTitleOverrides[conv.id]?.trim() || conv.title;
+
+  const visibleConversations = useMemo(() => {
+    const q = convSearch.trim().toLowerCase();
+    const pinnedSet = new Set(pinnedConvIds);
+    const filtered = conversations.filter((conv) => {
+      if (!q) return true;
+      const title = (convTitleOverrides[conv.id]?.trim() || conv.title).toLowerCase();
+      return title.includes(q) || conv.agentName.toLowerCase().includes(q);
+    });
+    return [...filtered].sort((a, b) => {
+      const ap = pinnedSet.has(a.id) ? 1 : 0;
+      const bp = pinnedSet.has(b.id) ? 1 : 0;
+      return bp - ap;
+    });
+  }, [conversations, convSearch, pinnedConvIds, convTitleOverrides]);
 
   // Multimodal attachment state
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachmentPayload[]>([]);
@@ -522,8 +597,9 @@ export function PlaygroundView({
 
   const handleExportMarkdown = () => {
     if (!activeAgent || messages.length === 0) return;
+    const activeConv = conversations.find((c) => c.id === activeConversationId);
     const convTitle =
-      conversations.find((c) => c.id === activeConversationId)?.title ||
+      (activeConv ? getConvDisplayTitle(activeConv) : '') ||
       messages[0]?.content.slice(0, 40) ||
       `${activeAgent.name} 对话记录`;
     const exportedAt = new Intl.DateTimeFormat('zh-CN', {
@@ -1106,6 +1182,29 @@ export function PlaygroundView({
             <Plus className="w-3.5 h-3.5" />
             <span>新建对话</span>
           </button>
+
+          {conversations.length > 0 && (
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={convSearch}
+                onChange={(e) => setConvSearch(e.target.value)}
+                placeholder="搜索历史会话..."
+                className="w-full pl-8 pr-6 py-1.5 text-xs bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+              />
+              {convSearch && (
+                <button
+                  type="button"
+                  onClick={() => setConvSearch('')}
+                  aria-label="清空搜索"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
@@ -1113,38 +1212,110 @@ export function PlaygroundView({
             <p className="px-3 py-4 text-xs text-slate-400 dark:text-slate-500 text-center">
               暂无历史对话，发送首条消息后自动保存。
             </p>
+          ) : visibleConversations.length === 0 ? (
+            <p className="px-3 py-4 text-xs text-slate-400 dark:text-slate-500 text-center">
+              未找到匹配的历史会话。
+            </p>
           ) : (
-            conversations.map((conv) => {
+            visibleConversations.map((conv) => {
               const active = conv.id === activeConversationId;
+              const isPinned = pinnedConvIds.includes(conv.id);
+              const isRenaming = renamingConvId === conv.id;
+              const displayTitle = getConvDisplayTitle(conv);
               return (
                 <div
                   key={conv.id}
-                  className={`group flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg transition-colors cursor-pointer ${
+                  className={`group flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-lg transition-colors cursor-pointer ${
                     active
                       ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-900 dark:text-blue-200'
                       : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60'
                   }`}
-                  onClick={() => onSelectConversation(conv.id)}
+                  onClick={() => {
+                    if (!isRenaming) onSelectConversation(conv.id);
+                  }}
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="text-xs font-medium truncate">{conv.title}</div>
+                    {isRenaming ? (
+                      <input
+                        type="text"
+                        autoFocus
+                        value={renamingText}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => setRenamingText(e.target.value)}
+                        onBlur={() => commitRenameConv(conv.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            commitRenameConv(conv.id);
+                          } else if (e.key === 'Escape') {
+                            setRenamingConvId(null);
+                            setRenamingText('');
+                          }
+                        }}
+                        className="w-full px-1.5 py-0.5 text-xs bg-white dark:bg-slate-900 border border-blue-500 rounded text-slate-900 dark:text-slate-100 focus:outline-none"
+                      />
+                    ) : (
+                      <div className="flex items-center gap-1 min-w-0">
+                        {isPinned && (
+                          <Pin className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />
+                        )}
+                        <span className="text-xs font-medium truncate">{displayTitle}</span>
+                      </div>
+                    )}
                     <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
                       {conv.agentName} ·{' '}
                       <span className="tabular-nums">{conv.messageCount} 条</span>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDeleteConversation(conv.id);
-                    }}
-                    title="删除对话"
-                    aria-label={`删除对话 ${conv.title}`}
-                    className="opacity-0 group-hover:opacity-100 p-1 text-slate-400 hover:text-red-700 dark:hover:text-red-400 transition-opacity shrink-0"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  {!isRenaming && (
+                    <div
+                      className={`flex items-center shrink-0 transition-opacity ${
+                        active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          togglePinConv(conv.id);
+                        }}
+                        title={isPinned ? '取消置顶' : '置顶会话'}
+                        aria-label={isPinned ? `取消置顶 ${displayTitle}` : `置顶 ${displayTitle}`}
+                        className={`p-1 transition-colors ${
+                          isPinned
+                            ? 'text-blue-600 dark:text-blue-400 hover:text-slate-600 dark:hover:text-slate-300'
+                            : 'text-slate-400 hover:text-blue-700 dark:hover:text-blue-400'
+                        }`}
+                      >
+                        {isPinned ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setRenamingConvId(conv.id);
+                          setRenamingText(displayTitle);
+                        }}
+                        title="重命名会话"
+                        aria-label={`重命名会话 ${displayTitle}`}
+                        className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteConversation(conv.id);
+                        }}
+                        title="删除对话"
+                        aria-label={`删除对话 ${displayTitle}`}
+                        className="p-1 text-slate-400 hover:text-red-700 dark:hover:text-red-400 transition-colors"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
                 </div>
               );
             })

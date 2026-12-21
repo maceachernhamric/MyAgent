@@ -1,4 +1,14 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Bar,
+  CartesianGrid,
+  ComposedChart,
+  Line,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import {
   ArrowRight,
   Check,
@@ -230,10 +240,54 @@ export function EvalsView({
     [agents, targetAgentId]
   );
 
+  const [isDarkDom, setIsDarkDom] = useState<boolean>(() =>
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+  );
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const sync = () => setIsDarkDom(document.documentElement.classList.contains('dark'));
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    return () => obs.disconnect();
+  }, []);
+
   const suiteRuns = useMemo(() => {
     if (!selectedSuite) return [];
     return evalRuns.filter((r) => r.suiteId === selectedSuite.id);
   }, [evalRuns, selectedSuite]);
+
+  const trendData = useMemo(() => {
+    if (suiteRuns.length < 2) return [];
+    return [...suiteRuns]
+      .reverse()
+      .slice(-20)
+      .map((r, idx) => {
+        const ms = getMillis(r.createdAt);
+        const label = ms
+          ? new Intl.DateTimeFormat('zh-CN', {
+              month: '2-digit',
+              day: '2-digit',
+              hour: '2-digit',
+              minute: '2-digit',
+              hour12: false,
+            }).format(new Date(ms))
+          : `#${idx + 1}`;
+        return {
+          label,
+          shortLabel: ms
+            ? new Intl.DateTimeFormat('zh-CN', {
+                month: '2-digit',
+                day: '2-digit',
+              }).format(new Date(ms))
+            : `#${idx + 1}`,
+          passRate: r.passRate,
+          avgLatencyMs: r.avgLatencyMs,
+          agentName: r.agentName,
+          model: r.model,
+        };
+      });
+  }, [suiteRuns]);
 
   const inspectedRun = useMemo(() => {
     if (running) return null;
@@ -1012,6 +1066,91 @@ export function EvalsView({
                     </button>
                   )}
                 </div>
+                {trendData.length >= 2 && (
+                  <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-800/20">
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        通过率与平均耗时趋势（最近 {trendData.length} 次）
+                      </span>
+                      <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
+                        <span className="inline-flex items-center gap-1">
+                          <span className="w-2.5 h-0.5 rounded bg-blue-600 dark:bg-blue-400 inline-block" />
+                          通过率 (%)
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="w-2 h-2 rounded-xs bg-amber-400/75 dark:bg-amber-400/60 inline-block" />
+                          平均耗时 (ms)
+                        </span>
+                      </div>
+                    </div>
+                    <div className="h-48 w-full">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <ComposedChart data={trendData} margin={{ top: 6, right: 8, left: -12, bottom: 0 }}>
+                          <CartesianGrid
+                            strokeDasharray="3 3"
+                            stroke={isDarkDom ? '#334155' : '#e2e8f0'}
+                            vertical={false}
+                          />
+                          <XAxis
+                            dataKey="shortLabel"
+                            tick={{ fontSize: 11, fill: isDarkDom ? '#94a3b8' : '#64748b' }}
+                            tickLine={false}
+                            axisLine={{ stroke: isDarkDom ? '#334155' : '#e2e8f0' }}
+                          />
+                          <YAxis
+                            yAxisId="rate"
+                            domain={[0, 100]}
+                            tickFormatter={(v) => `${v}%`}
+                            tick={{ fontSize: 11, fill: isDarkDom ? '#94a3b8' : '#64748b' }}
+                            tickLine={false}
+                            axisLine={false}
+                          />
+                          <YAxis
+                            yAxisId="lat"
+                            orientation="right"
+                            tickFormatter={(v) => `${v}`}
+                            tick={{ fontSize: 11, fill: isDarkDom ? '#94a3b8' : '#64748b' }}
+                            tickLine={false}
+                            axisLine={false}
+                          />
+                          <Tooltip
+                            contentStyle={{
+                              backgroundColor: isDarkDom ? '#0f172a' : '#1e293b',
+                              border: isDarkDom ? '1px solid #334155' : 'none',
+                              borderRadius: '8px',
+                              fontSize: '12px',
+                              color: '#f8fafc',
+                            }}
+                            labelFormatter={(_, payload) => {
+                              const row = payload?.[0]?.payload as { label?: string; agentName?: string } | undefined;
+                              return row ? `${row.label} · ${row.agentName || ''}` : '';
+                            }}
+                            formatter={(value: unknown, name: unknown) => {
+                              if (name === 'passRate') return [`${value}%`, '通过率'];
+                              return [`${value} ms`, '平均耗时'];
+                            }}
+                          />
+                          <Bar
+                            yAxisId="lat"
+                            dataKey="avgLatencyMs"
+                            fill={isDarkDom ? 'rgba(251, 191, 36, 0.45)' : 'rgba(245, 158, 11, 0.45)'}
+                            radius={[4, 4, 0, 0]}
+                            maxBarSize={28}
+                          />
+                          <Line
+                            yAxisId="rate"
+                            type="monotone"
+                            dataKey="passRate"
+                            stroke={isDarkDom ? '#60a5fa' : '#1d4ed8'}
+                            strokeWidth={2}
+                            dot={{ r: 3, fill: isDarkDom ? '#60a5fa' : '#1d4ed8' }}
+                            activeDot={{ r: 5 }}
+                          />
+                        </ComposedChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+                )}
                 <div className="overflow-x-auto">
                   <table className="w-full text-sm border-collapse">
                     <thead>

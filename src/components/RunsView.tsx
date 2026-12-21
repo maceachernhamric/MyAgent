@@ -70,6 +70,8 @@ function formatDayKey(ms: number): string {
 export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'success' | 'error'>('all');
+  const [agentFilter, setAgentFilter] = useState<string>('all');
+  const [modelFilter, setModelFilter] = useState<string>('all');
   const [selectedRun, setSelectedRun] = useState<RunLog | null>(null);
   const [currency, setCurrency] = useState<CostCurrency>(() => {
     try {
@@ -187,18 +189,43 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
   const tooltipBg = isDark ? '#1e293b' : '#0f172a';
   const tooltipBorder = isDark ? '1px solid #334155' : 'none';
 
+  const agentOptions = useMemo(() => {
+    const names = new Set<string>();
+    for (const r of runs) {
+      if (r.agentName) names.add(r.agentName);
+    }
+    return Array.from(names).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  }, [runs]);
+
+  const modelOptions = useMemo(() => {
+    const models = new Set<string>();
+    for (const r of runs) {
+      if (r.model) models.add(r.model);
+    }
+    return Array.from(models).sort();
+  }, [runs]);
+
+  const hasActiveFilters =
+    statusFilter !== 'all' ||
+    agentFilter !== 'all' ||
+    modelFilter !== 'all' ||
+    search.trim().length > 0;
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return runs.filter((run) => {
       if (statusFilter !== 'all' && run.status !== statusFilter) return false;
+      if (agentFilter !== 'all' && run.agentName !== agentFilter) return false;
+      if (modelFilter !== 'all' && run.model !== modelFilter) return false;
       if (!q) return true;
       return (
         run.agentName.toLowerCase().includes(q) ||
+        run.model.toLowerCase().includes(q) ||
         run.promptPreview.toLowerCase().includes(q) ||
         run.outputPreview.toLowerCase().includes(q)
       );
     });
-  }, [runs, search, statusFilter]);
+  }, [runs, search, statusFilter, agentFilter, modelFilter]);
 
   const stats = useMemo(() => {
     const total = runs.length;
@@ -1060,63 +1087,115 @@ export function RunsView({ runs, loading, isDark, onDeleteRun }: RunsViewProps) 
       )}
 
       {/* Filters */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg self-start">
-          {[
-            { value: 'all' as const, label: '全部状态' },
-            { value: 'success' as const, label: '成功' },
-            { value: 'error' as const, label: '失败' },
-          ].map((tab) => (
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
+              {[
+                { value: 'all' as const, label: '全部状态' },
+                { value: 'success' as const, label: '成功' },
+                { value: 'error' as const, label: '失败' },
+              ].map((tab) => (
+                <button
+                  key={tab.value}
+                  type="button"
+                  onClick={() => setStatusFilter(tab.value)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    statusFilter === tab.value
+                      ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <select
+              value={agentFilter}
+              onChange={(e) => setAgentFilter(e.target.value)}
+              aria-label="按 Agent 筛选"
+              className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 max-w-[180px]"
+            >
+              <option value="all">全部 Agent / 工作流</option>
+              {agentOptions.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={modelFilter}
+              onChange={(e) => setModelFilter(e.target.value)}
+              aria-label="按模型筛选"
+              className="px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 max-w-[185px]"
+            >
+              <option value="all">全部模型</option>
+              {modelOptions.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusFilter('all');
+                  setAgentFilter('all');
+                  setModelFilter('all');
+                  setSearch('');
+                }}
+                className="px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 rounded-lg transition-colors whitespace-nowrap"
+              >
+                重置筛选
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2.5 w-full lg:w-auto">
+            <div className="relative flex-1 lg:w-64">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="搜索 Agent、模型或摘要..."
+                className="w-full pl-9 pr-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+              />
+            </div>
             <button
-              key={tab.value}
               type="button"
-              onClick={() => setStatusFilter(tab.value)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                statusFilter === tab.value
-                  ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              onClick={toggleDensity}
+              title={density === 'compact' ? '切换为舒适行高' : '切换为紧凑密度视图'}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                density === 'compact'
+                  ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
               }`}
             >
-              {tab.label}
+              <Rows3 className="w-3.5 h-3.5" />
+              <span>{density === 'compact' ? '紧凑' : '舒适'}</span>
             </button>
-          ))}
-        </div>
-
-        <div className="flex items-center gap-2.5 w-full sm:w-auto">
-          <div className="relative flex-1 sm:w-72">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索 Agent 或输入摘要..."
-              className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-            />
+            <button
+              type="button"
+              disabled={filtered.length === 0}
+              onClick={handleExportCsv}
+              title="导出当前筛选结果（Excel 兼容 UTF-8 BOM）"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>导出 CSV</span>
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={toggleDensity}
-            title={density === 'compact' ? '切换为舒适行高' : '切换为紧凑密度视图'}
-            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
-              density === 'compact'
-                ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
-                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
-            }`}
-          >
-            <Rows3 className="w-3.5 h-3.5" />
-            <span>{density === 'compact' ? '紧凑' : '舒适'}</span>
-          </button>
-          <button
-            type="button"
-            disabled={filtered.length === 0}
-            onClick={handleExportCsv}
-            title="导出当前筛选结果（Excel 兼容 UTF-8 BOM）"
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>导出 CSV</span>
-          </button>
         </div>
+        {hasActiveFilters && (
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+            当前筛选结果：{filtered.length} / {runs.length} 条记录
+          </div>
+        )}
       </div>
 
       {/* High-Density Table */}
