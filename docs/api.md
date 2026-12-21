@@ -1,6 +1,6 @@
 # 服务端 API 与 SSE 事件规范
 
-所有后端接口均挂载在 `server.ts`（Express，JSON 请求体上限 `10mb`）。
+所有后端接口均挂载在 `server.ts`（Express，JSON 请求体上限 `20mb`）。
 
 ## 接口总览
 
@@ -10,11 +10,15 @@
 | `POST` | `/api/tools/test` | JSON | 测试内置服务端函数工具 |
 | `POST` | `/api/tools/webhook/test` | JSON | 在线联调自定义 HTTP/Webhook 工具 |
 | `POST` | `/api/agent/run` | JSON | 单 Agent 非流式执行 |
-| `POST` | `/api/agent/stream` | SSE | 单 Agent 实时流式执行 |
-| `POST` | `/api/workflow/run` | SSE | 多 Agent 串行工作流执行 |
+| `POST` | `/api/agent/stream` | SSE | 单 Agent 实时流式执行（支持附件与 Harness 运行时护栏） |
+| `POST` | `/api/workflow/run` | SSE | 多 Agent DAG 工作流执行（支持串行、并行波次、条件分支与单步重试） |
 | `POST` | `/api/knowledge/parse` | JSON | PDF 文档提取为 Markdown |
 | `POST` | `/api/knowledge/fetch-url` | JSON | 公开网页 URL 正文抓取 |
+| `POST` | `/api/eval/judge` | JSON | 单条评测结果 AI 语义重新判分 |
+| `POST` | `/api/eval/diagnose` | JSON | 基于评测失败用例进行 AI 根因诊断与提示词改写建议 |
 | `POST` | `/api/eval/run` | SSE | 评测集批量回归执行与自动评分 |
+| `POST` | `/api/audio/transcribe` | JSON | 语音录音转写为文字 |
+| `POST` | `/api/audio/tts` | JSON | 文本转语音朗读（返回音频 Base64） |
 
 > SSE 接口响应头统一为 `Content-Type: text/event-stream; charset=utf-8`，事件帧格式为：
 > ```text
@@ -39,7 +43,9 @@
 
 `POST /api/tools/test`
 
-请求体：
+支持 `toolName`：`calculate_expression`、`get_current_datetime`、`analyze_text_stats`、`format_json_schema`。
+
+请求示例：
 ```json
 {
   "toolName": "calculate_expression",
@@ -47,18 +53,7 @@
 }
 ```
 
-支持的 `toolName`：`calculate_expression`、`get_current_datetime`、`analyze_text_stats`、`format_json_schema`。
-
-响应：
-```json
-{
-  "toolName": "calculate_expression",
-  "output": { "...": "工具返回结果" },
-  "latencyMs": 1
-}
-```
-
-错误：`400` 不支持的测试工具。
+响应：`{ "toolName", "output", "latencyMs" }`。
 
 ---
 
@@ -66,38 +61,12 @@
 
 `POST /api/tools/webhook/test`
 
-请求体：
-```json
-{
-  "tool": {
-    "id": "optional-id",
-    "name": "查询订单状态",
-    "slug": "query_order_status",
-    "description": "根据订单号查询物流状态",
-    "method": "POST",
-    "url": "https://api.example.com/orders/status",
-    "headers": [{ "key": "X-Client", "value": "lingshu" }],
-    "parameters": [
-      { "name": "orderId", "type": "string", "description": "订单编号", "required": true }
-    ]
-  },
-  "args": { "orderId": "ORD-1001" }
-}
-```
+请求体包含 `tool`（`name`、`slug`、`description`、`method`、`url`、`headers`、`parameters`）与 `args`。
 
 安全限制：
 - 仅允许公网 `http`/`https` 地址（校验证书主机名、IP 与 DNS 解析结果）。
 - 禁止重定向、强制 `10s` 超时、响应体读取上限 `16 KB`。
 - 过滤受控及逐跳请求头并剥离换行符。
-
-响应：
-```json
-{
-  "toolName": "查询订单状态",
-  "output": { "...": "HTTP 状态与解析后的响应内容" },
-  "latencyMs": 238
-}
-```
 
 ---
 
@@ -121,16 +90,33 @@
     { "role": "user", "content": "上一轮问题" },
     { "role": "assistant", "content": "上一轮回答" }
   ],
+  "attachments": [],
+  "harness": {
+    "enabled": true,
+    "maxToolRounds": 4,
+    "maxToolCalls": 8,
+    "blockDuplicateCalls": true,
+    "timeoutSeconds": 60,
+    "toolRetryOnError": true,
+    "requireCitation": false,
+    "mustIncludeKeywords": [],
+    "blockedKeywords": [],
+    "verifyEnabled": false,
+    "verifyCriteria": "结论需有明确依据、条理清晰且无明显幻觉或前后矛盾。",
+    "playbookRules": ""
+  },
   "prompt": "当前提问（必填，≤15000 字符）"
 }
 ```
+
+> **Harness 运行时字段说明**：当 `harness.enabled` 为 `true` 时，服务端会校验并强制执行推理轮次上限（1–8）、工具调用上限（1–20）、超时熔断（15–120 秒）、重复调用签名拦截、失败自动重试 1 次、Playbook/引用/关键词系统契约注入以及事后校验门（Evaluator Gate），并将执行情况以 `trace` 事件推送至前端。
 
 ### `/api/agent/stream` SSE 事件
 
 | 事件名 | Payload 示例 | 说明 |
 | --- | --- | --- |
 | `delta` | `{ "text": "片段..." }` | 增量文本 |
-| `trace` | `{ "step": { "kind": "tool_call", "title": "...", "detail": "..." } }` | 推理摘要、搜索、工具调用或返回轨迹 |
+| `trace` | `{ "step": { "kind": "thought\|search\|url\|tool_call\|tool_result", "title": "...", "detail": "..." } }` | 推理摘要、搜索、工具调用、Harness 护栏与校验门轨迹 |
 | `citation` | `{ "citation": { "url": "...", "title": "..." } }` | 网页来源引用 |
 | `knowledge_citations` | `{ "items": [ { "snippetId": "S1", "docId": "...", "docTitle": "...", "heading": "...", "content": "...", "score": 8.2, "matchedTerms": ["..."] } ] }` | 本轮命中的知识库智能分段引用 |
 | `done` | `{ "outputText", "model", "latencyMs", "citations", "knowledgeCitations", "traceSteps", "toolsUsed", "toolCallCount" }` | 执行完成汇总 |
@@ -138,7 +124,7 @@
 
 ---
 
-## 5. 多 Agent 串行工作流
+## 5. 多 Agent DAG 工作流
 
 `POST /api/workflow/run`（SSE）
 
@@ -148,6 +134,7 @@
   "input": "原始任务（必填，≤12000 字符）",
   "steps": [
     {
+      "id": "step_1",
       "label": "资料收集",
       "agentName": "行业研究分析师",
       "instructionTemplate": "{{input}}",
@@ -158,108 +145,48 @@
       "customTools": [],
       "knowledgeDocs": []
     }
-  ]
-}
-```
-
-说明：最多执行 **8** 个步骤；每步模板支持 `{{input}}` 与 `{{prev}}` 占位符。
-
-### SSE 事件
-
-| 事件名 | Payload 说明 |
-| --- | --- |
-| `step.start` | `{ stepIndex, label, agentName, promptPreview }` |
-| `step.delta` | `{ stepIndex, text }` |
-| `step.trace` | `{ stepIndex, step }` |
-| `step.citation` | `{ stepIndex, citation }` |
-| `step.complete` | `{ stepIndex, label, agentName, outputText, latencyMs, toolCallCount, citations, traceSteps }` |
-| `workflow.complete` | `{ finalOutput, totalLatencyMs, toolsUsed, totalToolCalls, totalCitations }` |
-| `workflow.error` | `{ message }` |
-
----
-
-## 6. 知识库 PDF 解析
-
-`POST /api/knowledge/parse`
-
-请求体：
-```json
-{
-  "fileName": "spec.pdf",
-  "mimeType": "application/pdf",
-  "dataBase64": "<Base64 编码的 PDF，长度 ≤7,500,000（约 5 MB）>"
-}
-```
-
-响应：
-```json
-{
-  "content": "# 文档标题\n...",
-  "truncated": false,
-  "originalLength": 3420
-}
-```
-
-说明：仅接受 `mimeType === "application/pdf"`；提取超过 `20,000` 字符时截断并置 `truncated: true`。
-
----
-
-## 7. 知识库网页 URL 抓取
-
-`POST /api/knowledge/fetch-url`
-
-请求体：
-```json
-{ "url": "https://example.com/article" }
-```
-
-响应：
-```json
-{
-  "title": "提取的网页标题",
-  "content": "> 来源链接：https://example.com/article\n\n# ...",
-  "truncated": false,
-  "sourceUrl": "https://example.com/article"
-}
-```
-
-说明：仅接受公网 `http`/`https` URL（≤2000 字符）；超过 `20,000` 字符自动截断。
-
----
-
-## 8. 批量回归评测
-
-`POST /api/eval/run`（SSE）
-
-请求体：
-```json
-{
-  "agent": {
-    "model": "gemini-helium",
-    "thinkingLevel": "medium",
-    "systemInstruction": "...",
-    "enabledTools": ["calculate_expression"],
-    "customTools": [],
-    "knowledgeDocs": []
-  },
-  "cases": [
+  ],
+  "edges": [
     {
-      "id": "case_1",
-      "prompt": "请计算 (1280 * 1.13 + 350) / 12",
-      "expectedKeywords": ["149.7"],
-      "judgeCriteria": "结果需准确"
+      "id": "edge_1",
+      "fromStepId": "step_1",
+      "toStepId": "step_2",
+      "conditionType": "always",
+      "conditionValue": ""
     }
-  ]
+  ],
+  "startStepIndex": 0,
+  "initialPrevOutput": "",
+  "initialOutputsByStepId": {}
 }
 ```
 
-说明：单次最多 **25** 条用例；若用例包含 `judgeCriteria`，除关键词校验外还会调用 `gemini-helium` 以结构化 JSON（`pass` / `score` / `reason`）判分，最终 `passed = keywordPass && judgePass`。
+说明：最多执行 **8** 个节点；支持 DAG 并行波次调度、条件分支（`always` / `contains` / `not_contains` / `ai_condition`）及失败节点缓存复用重试；每步模板支持 `{{input}}` 与 `{{prev}}` 占位符。
 
 ### SSE 事件
 
-| 事件名 | Payload 说明 |
-| --- | --- |
-| `case.start` | `{ index, caseId, prompt }` |
-| `case.done` | `{ index, result }`（含 `actualOutput`、`matchedKeywords`、`missingKeywords`、`passed`、`score`、`reason`、`latencyMs`、`errorMessage`） |
-| `eval.complete` | `{ totalCases, passedCases, passRate, avgLatencyMs, results }` |
-| `eval.error` | `{ message }` |
+- `step.start` / `step.delta` / `step.trace` / `step.citation` / `step.complete`
+- `step.skip`（条件分支未命中跳过） / `edge.status`（连线条件评估结果）
+- `workflow.complete` / `workflow.error`
+
+---
+
+## 6. 知识库接口
+
+- `POST /api/knowledge/parse`：接收 `{ fileName, mimeType: "application/pdf", dataBase64 }`（≤5 MB），提取为 Markdown（超 `20,000` 字符截断并置 `truncated: true`）。
+- `POST /api/knowledge/fetch-url`：接收 `{ url }`（仅公网 `http`/`https`，≤2000 字符），返回 `{ title, content, truncated, sourceUrl }`。
+
+---
+
+## 7. 评测相关接口
+
+- `POST /api/eval/run`（SSE）：批量执行最多 **25** 条测试用例（支持 `judgeMode`: `hybrid` / `ai` / `keyword`），推送 `case.start`、`case.done`、`eval.complete`、`eval.error`。
+- `POST /api/eval/judge`：对单条用例输出执行 AI 语义裁判评分，返回 `{ passed, score, reason }`。
+- `POST /api/eval/diagnose`：汇总失败用例并调用模型生成问题根因分析与提示词优化建议。
+
+---
+
+## 8. 音频接口
+
+- `POST /api/audio/transcribe`：接收录音音频 Base64 与 `mimeType`，返回识别文字。
+- `POST /api/audio/tts`：接收待朗读文本，返回合成音频 Base64 与 `mimeType`。
